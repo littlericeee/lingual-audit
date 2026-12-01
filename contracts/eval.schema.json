@@ -11,7 +11,18 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["contract_version", "artifact_kind", "dataset_version", "cases"],
+      "if": {
+        "required": ["audit_direction"],
+        "properties": { "audit_direction": { "const": "zh_to_en" } }
+      },
+      "then": {
+        "properties": { "cases": { "items": { "required": ["acceptable_en_terms"] } } }
+      },
+      "else": {
+        "properties": { "cases": { "items": { "required": ["acceptable_zh_terms"] } } }
+      },
       "properties": {
+        "audit_direction": { "$ref": "common.schema.json#/$defs/audit_direction" },
         "contract_version": { "$ref": "common.schema.json#/$defs/contract_version" },
         "artifact_kind": { "const": "golden_set" },
         "dataset_version": { "type": "string", "minLength": 1 },
@@ -30,7 +41,6 @@
               "target_region",
               "target_locale",
               "expected_verdicts",
-              "acceptable_zh_terms",
               "expected_doc_ids",
               "must_abstain"
             ],
@@ -79,6 +89,10 @@
                 "type": "array",
                 "items": { "type": "string" }
               },
+              "acceptable_en_terms": {
+                "type": "array",
+                "items": { "type": "string" }
+              },
               "expected_doc_ids": {
                 "type": "array",
                 "items": { "$ref": "common.schema.json#/$defs/doc_id" }
@@ -105,6 +119,7 @@
       "properties": {
         "contract_version": { "$ref": "common.schema.json#/$defs/contract_version" },
         "artifact_kind": { "const": "eval_report" },
+        "audit_direction": { "$ref": "common.schema.json#/$defs/audit_direction" },
         "evaluated_at": { "$ref": "common.schema.json#/$defs/iso_datetime" },
         "dataset_version": { "type": "string" },
         "arm_name": { "type": "string" },
@@ -133,7 +148,16 @@
           }
         },
         "per_category": { "type": "object" },
-        "case_results": { "type": "array" }
+        "case_results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "predicted_zh": { "type": ["string", "null"] },
+              "predicted_en": { "type": ["string", "null"] }
+            }
+          }
+        }
       }
     }
   }

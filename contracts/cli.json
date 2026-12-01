@@ -58,14 +58,26 @@
       "summary": "Record deterministic local web evidence, parse corpus documents into normalized glossary entries and chunks, then build a rebuildable SQLite FTS5 index."
     },
     "retrieve": {
-      "options": { "--direction": "en-to-zh (default) or zh-to-en; underscores are also accepted. Default target locale is zh-CN or en-US respectively." },
+      "options": {
+        "--workspace": "Optional directory containing run.json. Explicit settings override each workspace default independently.",
+        "--direction": "en-to-zh or zh-to-en (underscores also accepted). Defaults to the workspace audit_direction, then en-to-zh.",
+        "--target-region": "Defaults to the workspace target_region, then CN_MAINLAND.",
+        "--target-locale": "Defaults to the workspace target_locale, then zh-CN for en-to-zh or en-US for zh-to-en.",
+        "--policy": "Defaults to <workspace>/corpus/authority_policy.json when present, then the built-in policy."
+      },
       "status": "implemented",
       "summary": "Query SQLite glossary + FTS5 (+ optional vector) using UI context and emit controlled evidence bundles."
     },
     "review": {
       "status": "implemented",
       "subcommands": ["prepare", "validate", "consistency"],
-      "prepare_options": { "--direction": "en-to-zh (default) or zh-to-en; underscores are also accepted. Default target locale is zh-CN or en-US respectively." },
+      "prepare_options": {
+        "--workspace": "Optional directory containing run.json. Explicit settings override each workspace default independently.",
+        "--direction": "en-to-zh or zh-to-en (underscores also accepted). Defaults to the workspace audit_direction, then en-to-zh.",
+        "--target-region": "Defaults to the workspace target_region, then CN_MAINLAND.",
+        "--target-locale": "Defaults to the workspace target_locale, then zh-CN for en-to-zh or en-US for zh-to-en.",
+        "--policy": "Defaults to <workspace>/corpus/authority_policy.json when present, then the built-in policy."
+      },
       "validate_options": {
         "--packets": "Optional prepared packets.json path; defaults to <records-dir>/packets.json when present."
       },
@@ -81,6 +93,9 @@
     },
     "evaluate": {
       "status": "implemented",
+      "options": {
+        "--direction": "en-to-zh or zh-to-en (underscores also accepted). Defaults to the golden set audit_direction, then en-to-zh. Directions declared in the golden set and predictions must match the evaluation."
+      },
       "summary": "Run golden-set evaluation and ablation comparisons across retrieval modes."
     },
     "explore": {

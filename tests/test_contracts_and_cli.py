@@ -13,6 +13,7 @@ from lingual_audit.cli import main
 from lingual_audit.contracts import (
     CONTRACT_VERSION,
     EXCEL_COLUMNS,
+    EXCEL_COLUMNS_BY_DIRECTION,
     EXIT_CODES,
     VERDICT_STYLES,
     contracts_dir,
@@ -399,6 +400,9 @@ def test_cli_phase0_commands(tmp_path: Path, capsys) -> None:
     doc_out = json.loads(capsys.readouterr().out)
     assert doc_out["sqlite"]["fts5_available"] is True
     assert tuple(doc_out["excel_columns"]) == EXCEL_COLUMNS
+    assert doc_out["excel_columns_by_direction"] == {
+        direction: list(columns) for direction, columns in EXCEL_COLUMNS_BY_DIRECTION.items()
+    }
 
     assert (
         main(["validate", "--kind", "menu_map", str(FIXTURES / "records" / "menu-map.json")])

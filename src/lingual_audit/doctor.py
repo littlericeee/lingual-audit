@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from lingual_audit.contracts import CONTRACT_VERSION, EXCEL_COLUMNS
+from lingual_audit.contracts import CONTRACT_VERSION, EXCEL_COLUMNS, EXCEL_COLUMNS_BY_DIRECTION
 
 _DIST_NAMES: dict[str, str] = {
     "yaml": "PyYAML",
@@ -136,6 +136,9 @@ def collect_doctor_report() -> dict[str, Any]:
         "platform": platform.platform(),
         "sqlite": sqlite_info,
         "excel_columns": list(EXCEL_COLUMNS),
+        "excel_columns_by_direction": {
+            direction: list(columns) for direction, columns in EXCEL_COLUMNS_BY_DIRECTION.items()
+        },
         "core_dependencies": core_modules,
         "optional_dependencies": optional_modules,
         "browser": browser_info,

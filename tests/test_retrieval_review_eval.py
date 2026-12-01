@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from lingual_audit.cli import main
 from lingual_audit.contracts import ContractValidationError, sha256_text, validate_payload
 from lingual_audit.evaluate import predict_from_bundle, run_golden_evaluation
 from lingual_audit.retrieval import retrieve_for_item, retrieve_for_page
@@ -20,10 +21,11 @@ from lingual_audit.review import (
     prepare_review_packets,
     validate_reviews_against_index,
 )
-from lingual_audit.state import atomic_write_json, default_authority_policy
+from lingual_audit.state import atomic_write_json, default_authority_policy, init_workspace
 
 FIXTURES = Path(__file__).parent / "fixtures"
 GOLDEN = FIXTURES / "golden" / "golden_set_v0.json"
+REVERSE_GOLDEN = FIXTURES / "golden" / "golden_set_zh_to_en.json"
 FINANCE_POLICY = FIXTURES / "corpus" / "authority_policy.json"
 SNAPSHOT = sha256_text("fixture corpus snapshot")
 LOCATOR = {"format": "html", "file_sha256": sha256_text("fixture"), "heading_path": ["Terms"]}
@@ -774,6 +776,52 @@ def test_review_packets_and_observed_text(finance_db: Path, records: Path, tmp_p
     assert bad["error_count"] == 3
 
 
+@pytest.mark.parametrize("prepare", [False, True], ids=["retrieve", "review-prepare"])
+def test_workspace_defaults_and_independent_overrides(finance_db, records, tmp_path, prepare):
+    workspace = tmp_path / "workspace"
+    init_workspace(workspace, "RUN-20261201-0001", "Example", audit_direction="zh_to_en",
+                   target_region="HK", target_locale="en-GB", policy_version="workspace-1")
+    policy = workspace / "corpus" / "authority_policy.json"
+    scoped = json.loads(policy.read_text(encoding="utf-8"))
+    scoped["region_fallback_order"]["HK"].append("CN_MAINLAND")
+    atomic_write_json(policy, scoped)
+
+    output = tmp_path / "out.json"
+    cmd = (["review", "prepare", "--records-dir", str(records)] if prepare else
+           ["retrieve", "--page-file", str(records / "pages" / "PG-000002.json")])
+    cmd += ["--db-path", str(finance_db), "--output", str(output), "--workspace", str(workspace)]
+    for options, direction, region, locale, version, no_hit in [
+        ([], "zh_to_en", "HK", "en-GB", "workspace-1", False),
+        (["--policy", str(FINANCE_POLICY)], "zh_to_en", "HK", "en-GB", "1.0.0", True),
+        (["--direction", "en-to-zh"], "en_to_zh", "HK", "en-GB", "workspace-1", True),
+        (["--direction", "en_to_zh", "--target-region", "CN_MAINLAND", "--target-locale", "zh-CN",
+          "--policy", str(FINANCE_POLICY)], "en_to_zh", "CN_MAINLAND", "zh-CN", "1.0.0", False),
+    ]:
+        assert main([*cmd, *options]) == 0
+        payload = json.loads(output.read_text(encoding="utf-8"))
+        if prepare:
+            assert (payload["audit_direction"], payload["policy_version"]) == (direction, version)
+            bundles = [row["evidence_bundle"] for row in payload["items"]]
+        else:
+            bundles = payload
+        bundle = next(b for b in bundles if b["item_id"] == "UI-000002")
+        assert bundle.get("audit_direction", "en_to_zh") == direction
+        assert (bundle["query"]["target_region"], bundle["query"]["target_locale"]) == (region, locale)
+        assert bundle["conflict_flags"]["no_authoritative_hit"] is no_hit
+
+
+def test_legacy_workspace_without_policy(finance_db, records, tmp_path):
+    workspace = tmp_path / "legacy"
+    state = init_workspace(tmp_path / "current", "RUN-20261201-0001", "Example")
+    state.pop("audit_direction")
+    state["contract_version"] = "1.0.0"
+    atomic_write_json(workspace / "run.json", state)
+    page = records / "pages" / "PG-000002.json"
+    assert retrieve_for_page(finance_db, page, workspace=workspace) == retrieve_for_page(finance_db, page)
+    with pytest.raises(FileNotFoundError, match="run.json"):
+        retrieve_for_page(finance_db, page, workspace=tmp_path / "missing")
+
+
 def test_english_only_chunk_cannot_authorize_change(finance_db: Path, tmp_path: Path) -> None:
     en = "Synthetic Credit Overlay"
     bundle = evidence(finance_db, en, "risk_management")
@@ -1077,6 +1125,53 @@ def test_golden_splits(finance_db: Path, split: str, count: int) -> None:
     if split != "holdout":
         raw_key = next(row for row in report["case_results"] if row["case_id"] == "GS-0006")
         assert raw_key["predicted_verdict"] == "缺译"
+
+
+def test_reverse_golden_evaluation_and_contract(finance_db, tmp_path, capsys):
+    args = ["evaluate", "--golden-set", str(REVERSE_GOLDEN), "--db-path", str(finance_db)]
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert validate_payload("eval_report", report) == []
+    assert report["audit_direction"] == "zh_to_en"
+    assert [(r["predicted_verdict"], r["predicted_en"]) for r in report["case_results"]] == [
+        ("建议修改", "Counterparty"), ("保留", "VALUE DATE"),
+    ]
+    assert all("predicted_zh" not in r for r in report["case_results"])
+    assert all(report["metrics"][k] == 1 for k in (
+        "evidence_recall_at_k", "citation_integrity_rate", "verdict_accuracy", "term_accuracy",
+    ))
+
+    golden = json.loads(REVERSE_GOLDEN.read_text(encoding="utf-8"))
+    del golden["audit_direction"]
+    assert validate_payload("golden_set", golden)
+    path = tmp_path / "undeclared.json"
+    atomic_write_json(path, golden)
+    explicit = run_golden_evaluation(path, finance_db, direction="zh-to-en")
+    assert explicit["case_results"] == report["case_results"]
+    golden["audit_direction"] = "zh_to_en"
+    golden["cases"][0]["acceptable_zh_terms"] = golden["cases"][0].pop("acceptable_en_terms")
+    assert validate_payload("golden_set", golden)
+
+
+def test_reverse_external_predictions_and_direction_conflicts(finance_db, tmp_path, capsys):
+    predictions = tmp_path / "predictions.json"
+    args = ["evaluate", "--golden-set", str(REVERSE_GOLDEN), "--db-path", str(finance_db),
+            "--predictions", str(predictions)]
+    rows = [{"item_id": "UI-000001", "verdict": "建议修改", "suggested_en": "Counterparty"},
+            {"item_id": "UI-000002", "verdict": "保留", "suggested_en": None}]
+    atomic_write_json(predictions, {"audit_direction": "zh_to_en", "reviews": rows})
+    assert main([*args, "--direction", "zh_to_en"]) == 0
+    assert json.loads(capsys.readouterr().out)["metrics"]["term_accuracy"] == 1
+    assert main([*args, "--direction", "en-to-zh"]) == 10
+    assert "Golden set audit_direction" in capsys.readouterr().err
+
+    atomic_write_json(predictions, {"audit_direction": "en_to_zh", "reviews": rows})
+    assert main(args) == 10
+    assert "Predictions audit_direction" in capsys.readouterr().err
+    rows[0]["suggested_en"] = 42
+    atomic_write_json(predictions, rows)
+    assert main(args) == 10
+    assert "suggested_en must be a string or null" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("use_map", [False, True])

@@ -19,7 +19,8 @@ from lingual_audit.contracts import (
     normalize_audit_direction,
     validate_payload,
 )
-from lingual_audit.state import default_authority_policy
+from lingual_audit.sanitize import is_forbidden_secret_path
+from lingual_audit.state import default_authority_policy, load_run_state
 
 _MODES = {"glossary_fts", "hybrid_vector", "hybrid_vector_rerank"}
 _SCOPE_ORDER = (
@@ -48,11 +49,39 @@ def cjk_bigrams(value: str) -> list[str]:
 def load_authority_policy(path: Path | None, target_region: str) -> dict[str, Any]:
     if path is None:
         return default_authority_policy(target_region=target_region)
+    if is_forbidden_secret_path(path) or is_forbidden_secret_path(path.resolve()):
+        raise ValueError("Unsafe authority policy path")
     policy = json.loads(path.read_text(encoding="utf-8"))
     errors = validate_payload("authority_policy", policy)
     if errors:
         raise ContractValidationError(errors)
     return policy
+
+
+def resolve_retrieval_options(
+    workspace: Path | None,
+    direction: str | None,
+    target_region: str | None,
+    target_locale: str | None,
+    policy_path: Path | None,
+) -> tuple[str, str, str | None, Path | None]:
+    """Inherit each omitted setting independently from a validated run."""
+    run = {}
+    if workspace is not None:
+        run_path = workspace / "run.json"
+        if is_forbidden_secret_path(run_path) or is_forbidden_secret_path(run_path.resolve()):
+            raise ValueError("Unsafe workspace run.json path")
+        run = load_run_state(workspace)
+        if policy_path is None:
+            workspace_policy = workspace / "corpus" / "authority_policy.json"
+            if workspace_policy.is_file():
+                policy_path = workspace_policy
+    return (
+        normalize_audit_direction(direction if direction is not None else run.get("audit_direction")),
+        target_region if target_region is not None else run.get("target_region", "CN_MAINLAND"),
+        target_locale if target_locale is not None else run.get("target_locale"),
+        policy_path,
+    )
 
 
 @contextmanager
@@ -605,14 +634,18 @@ def retrieve_for_item(
 def retrieve_for_page(
     db_path: Path,
     page_inventory_path: Path,
-    target_region: str = "CN_MAINLAND",
+    target_region: str | None = None,
     target_locale: str | None = None,
     policy_path: Path | None = None,
     top_k: int = 8,
     mode: str = "glossary_fts",
-    direction: str = "en_to_zh",
+    direction: str | None = None,
+    workspace: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Retrieve every item using the inventory's declared domain and one SQLite snapshot."""
+    direction, target_region, target_locale, policy_path = resolve_retrieval_options(
+        workspace, direction, target_region, target_locale, policy_path
+    )
     page = json.loads(page_inventory_path.read_text(encoding="utf-8"))
     policy = load_authority_policy(policy_path, target_region)
     with read_index(db_path) as db:

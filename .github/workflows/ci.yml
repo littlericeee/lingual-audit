@@ -23,15 +23,21 @@ jobs:
       - run: lingual-audit sanitize-check .
       - name: Run offline synthetic demo
         run: |
-          mkdir -p /tmp/ci-demo
-          lingual-audit corpus ingest --manifest tests/fixtures/corpus/manifest.json --output-dir /tmp/ci-demo/normalized
-          lingual-audit corpus index --normalized-dir /tmp/ci-demo/normalized --db-path /tmp/ci-demo/index.sqlite
-          lingual-audit review prepare --db-path /tmp/ci-demo/index.sqlite --records-dir tests/fixtures/records --output /tmp/ci-demo/packets.json --policy tests/fixtures/corpus/authority_policy.json
-          python3 examples/build_demo_review.py /tmp/ci-demo/packets.json /tmp/ci-demo/review.json
-          lingual-audit review validate --review-file /tmp/ci-demo/review.json --db-path /tmp/ci-demo/index.sqlite --records-dir tests/fixtures/records --packets /tmp/ci-demo/packets.json
-          lingual-audit review consistency --review-file /tmp/ci-demo/review.json
-          lingual-audit export --menu-map tests/fixtures/records/menu-map.json --review-file /tmp/ci-demo/review.json --output-xlsx /tmp/ci-demo/audit.xlsx --manifest-output /tmp/ci-demo/delivery-manifest.json --with-summary
-          lingual-audit verify --workbook /tmp/ci-demo/audit.xlsx --manifest /tmp/ci-demo/delivery-manifest.json --review-file /tmp/ci-demo/review.json
+          run_demo() {
+            local out="$1"
+            shift
+            mkdir -p "$out"
+            lingual-audit corpus ingest --manifest tests/fixtures/corpus/manifest.json --output-dir "$out/normalized"
+            lingual-audit corpus index --normalized-dir "$out/normalized" --db-path "$out/index.sqlite"
+            lingual-audit review prepare --db-path "$out/index.sqlite" --records-dir tests/fixtures/records --output "$out/packets.json" --policy tests/fixtures/corpus/authority_policy.json "$@"
+            python3 examples/build_demo_review.py "$out/packets.json" "$out/review.json"
+            lingual-audit review validate --review-file "$out/review.json" --db-path "$out/index.sqlite" --records-dir tests/fixtures/records --packets "$out/packets.json"
+            lingual-audit review consistency --review-file "$out/review.json"
+            lingual-audit export --menu-map tests/fixtures/records/menu-map.json --review-file "$out/review.json" --output-xlsx "$out/audit.xlsx" --manifest-output "$out/delivery-manifest.json" --with-summary
+            lingual-audit verify --workbook "$out/audit.xlsx" --manifest "$out/delivery-manifest.json" --review-file "$out/review.json"
+          }
+          run_demo /tmp/ci-demo
+          run_demo /tmp/ci-demo-zh-to-en --direction zh-to-en
       - name: Build and install wheel
         run: |
           python -m pip wheel --no-deps -w /tmp/wheel-dist .

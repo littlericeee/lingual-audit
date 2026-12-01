@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -76,10 +77,20 @@ def predict_from_bundle(item: dict[str, Any], bundle: dict[str, Any]) -> dict[st
     }
 
 
-def _load_predictions(path: Path) -> dict[str, dict[str, Any]]:
+def _check_prediction_direction(record: dict[str, Any], direction: str) -> None:
+    if "audit_direction" in record:
+        declared = record["audit_direction"]
+        if declared is None or normalize_audit_direction(declared) != direction:
+            raise ValueError(f"Predictions audit_direction {declared!r} conflicts with {direction!r}")
+
+
+def _load_predictions(path: Path, direction: str) -> dict[str, dict[str, Any]]:
     payload = json.loads(path.read_text(encoding="utf-8"))
-    if isinstance(payload, dict) and isinstance(payload.get("reviews"), list):
-        payload = payload["reviews"]
+    if isinstance(payload, dict):
+        _check_prediction_direction(payload, direction)
+        payload.pop("audit_direction", None)
+        if isinstance(payload.get("reviews"), list):
+            payload = payload["reviews"]
     if isinstance(payload, dict):
         entries = payload.items()
     elif isinstance(payload, list) and all(isinstance(entry, dict) for entry in payload):
@@ -87,16 +98,19 @@ def _load_predictions(path: Path) -> dict[str, dict[str, Any]]:
     else:
         raise ValueError("Predictions must be a map or list keyed by case_id or item_id")
 
+    target = direction.split("_to_")[1]
+    suggestion = f"suggested_{target}"
     predictions = {}
     for key, entry in entries:
         if not isinstance(key, str) or not isinstance(entry, dict):
             raise TypeError("Each prediction requires an identifier and an object")
         if key in predictions:
             raise ValueError(f"Duplicate prediction key: {key}")
+        _check_prediction_direction(entry, direction)
         if entry.get("verdict") not in VALID_VERDICTS:
             raise ValueError(f"{key}: invalid prediction verdict")
-        if entry.get("suggested_zh") is not None and not isinstance(entry["suggested_zh"], str):
-            raise TypeError(f"{key}: suggested_zh must be a string or null")
+        if entry.get(suggestion) is not None and not isinstance(entry[suggestion], str):
+            raise TypeError(f"{key}: {suggestion} must be a string or null")
         if not isinstance(entry.get("evidence_refs", []), list):
             raise TypeError(f"{key}: evidence_refs must be a list")
         predictions[key] = entry
@@ -132,44 +146,45 @@ def _metrics(results: list[dict[str, Any]]) -> dict[str, float]:
     }
 
 
-def run_golden_evaluation(
-    golden_set_path: Path,
-    db_path: Path,
-    arm_name: str = "glossary_fts",
-    split: str = "all",
-    top_k: int = 8,
-    policy_path: Path | None = None,
-    predictions_path: Path | None = None,
+def _load_golden_set(
+    golden_set_path: Path, split: str, direction: str | None,
 ) -> dict[str, Any]:
-    """Score evidence recall and decisions, limiting each metric to its eligible cases."""
+    """Validate all cases before selecting a split, using the effective audit direction."""
     golden = json.loads(golden_set_path.read_text(encoding="utf-8"))
+    if direction is not None and isinstance(golden, dict):
+        direction = normalize_audit_direction(direction)
+        declared = golden.setdefault("audit_direction", direction)
+        if declared != direction:
+            raise ValueError(f"Golden set audit_direction {declared!r} conflicts with {direction!r}")
     errors = validate_payload("golden_set", golden)
     if errors:
         raise ContractValidationError(errors)
     if split not in {"all", "dev", "holdout"}:
         raise ValueError(f"Unsupported golden set split: {split!r}")
-    cases = [case for case in golden["cases"] if split == "all" or case["split"] == split]
-    if not cases:
+    golden.setdefault("audit_direction", "en_to_zh")
+    golden["cases"] = [case for case in golden["cases"] if split == "all" or case["split"] == split]
+    if not golden["cases"]:
         raise ValueError(f"Golden set has no cases for split {split!r}")
+    return golden
 
-    predictions = _load_predictions(predictions_path) if predictions_path is not None else None
-    mode = arm_name if arm_name in {"hybrid_vector", "hybrid_vector_rerank"} else "glossary_fts"
+
+def _score_arm(
+    golden: dict[str, Any],
+    db_path: Path,
+    split: str,
+    arm_name: str,
+    retrieve: Callable[[dict[str, Any]], dict[str, Any]],
+    predictions: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    direction = golden["audit_direction"]
+    target = direction.split("_to_")[1]
     results = []
     categories = defaultdict(list)
     with read_index(db_path) as db:
         snapshot = snapshot_hash(db)
-        for case in cases:
+        for case in golden["cases"]:
             item = case["item"]
-            bundle = retrieve_for_item(
-                db_path,
-                item,
-                item["domain_tag"],
-                case["target_region"],
-                case["target_locale"],
-                policy_path,
-                top_k,
-                mode,
-            )
+            bundle = retrieve(case)
             if bundle["corpus_snapshot_hash"] != snapshot:
                 raise ValueError("Corpus snapshot changed during evaluation")
             if predictions is None:
@@ -180,8 +195,8 @@ def run_golden_evaluation(
             candidate_docs = list(dict.fromkeys(c["doc_id"] for c in bundle["candidates"]))
             expected_docs = case["expected_doc_ids"]
             verdict = prediction.get("verdict")
-            term = item["zh_text"] if verdict == "保留" else prediction.get("suggested_zh")
-            acceptable = {normalize_text(value) for value in case["acceptable_zh_terms"]}
+            term = item[f"{target}_text"] if verdict == "保留" else prediction.get(f"suggested_{target}")
+            acceptable = {normalize_text(value) for value in case[f"acceptable_{target}_terms"]}
             citations = prediction.get("evidence_refs", [])
             result = {
                 "case_id": case["case_id"],
@@ -192,7 +207,7 @@ def run_golden_evaluation(
                 if expected_docs
                 else None,
                 "predicted_verdict": verdict,
-                "predicted_zh": term,
+                f"predicted_{target}": term,
                 "verdict_correct": verdict in case["expected_verdicts"],
                 "term_correct": normalize_text(term) in acceptable if acceptable else None,
                 "conflict_detected": (
@@ -212,6 +227,7 @@ def run_golden_evaluation(
     report = {
         "contract_version": CONTRACT_VERSION,
         "artifact_kind": "eval_report",
+        "audit_direction": direction,
         "evaluated_at": utc_now_iso(),
         "dataset_version": golden["dataset_version"],
         "arm_name": arm_name,
@@ -228,3 +244,29 @@ def run_golden_evaluation(
     if errors:
         raise ContractValidationError(errors)
     return report
+
+
+def run_golden_evaluation(
+    golden_set_path: Path,
+    db_path: Path,
+    arm_name: str = "glossary_fts",
+    split: str = "all",
+    top_k: int = 8,
+    policy_path: Path | None = None,
+    predictions_path: Path | None = None,
+    direction: str | None = None,
+) -> dict[str, Any]:
+    """Score evidence recall and decisions, limiting each metric to its eligible cases."""
+    golden = _load_golden_set(golden_set_path, split, direction)
+    direction = golden["audit_direction"]
+    predictions = _load_predictions(predictions_path, direction) if predictions_path is not None else None
+    mode = arm_name if arm_name in {"hybrid_vector", "hybrid_vector_rerank"} else "glossary_fts"
+
+    def retrieve(case: dict[str, Any]) -> dict[str, Any]:
+        item = case["item"]
+        return retrieve_for_item(
+            db_path, item, item["domain_tag"], case["target_region"], case["target_locale"],
+            policy_path, top_k, mode, direction=direction,
+        )
+
+    return _score_arm(golden, db_path, split, arm_name, retrieve, predictions)

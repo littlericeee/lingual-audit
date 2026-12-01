@@ -1,0 +1,48 @@
+{
+  "contract_version": "1.1.0",
+  "artifact_kind": "golden_set",
+  "dataset_version": "reverse-1",
+  "audit_direction": "zh_to_en",
+  "cases": [
+    {
+      "case_id": "GS-0001",
+      "split": "dev",
+      "concept_family": "fx_counterparty",
+      "category": "standard_term",
+      "item": {
+        "item_id": "UI-000001",
+        "hierarchy_path": "外汇交易 > 簿记",
+        "domain_tag": "fx",
+        "control_type": "label",
+        "en_text": "Unrelated label",
+        "zh_text": "交易对手方"
+      },
+      "target_region": "CN_MAINLAND",
+      "target_locale": "en-US",
+      "expected_verdicts": ["建议修改"],
+      "acceptable_en_terms": ["Counterparty"],
+      "expected_doc_ids": ["DOC-CN-FX-2025", "DOC-PDF-GLOSSARY"],
+      "must_abstain": false
+    },
+    {
+      "case_id": "GS-0002",
+      "split": "holdout",
+      "concept_family": "fx_value_date",
+      "category": "standard_term",
+      "item": {
+        "item_id": "UI-000002",
+        "hierarchy_path": "外汇交易 > 簿记",
+        "domain_tag": "fx",
+        "control_type": "label",
+        "en_text": "VALUE DATE",
+        "zh_text": "起息日"
+      },
+      "target_region": "CN_MAINLAND",
+      "target_locale": "en-US",
+      "expected_verdicts": ["保留"],
+      "acceptable_en_terms": ["Value Date"],
+      "expected_doc_ids": ["DOC-CN-FX-2025", "DOC-XLSX-FIELDS"],
+      "must_abstain": false
+    }
+  ]
+}

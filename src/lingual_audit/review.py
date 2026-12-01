@@ -18,6 +18,7 @@ from lingual_audit.retrieval import (
     load_authority_policy,
     normalize_text,
     read_index,
+    resolve_retrieval_options,
     retrieve_for_page,
     snapshot_hash,
     supports_translation,
@@ -75,14 +76,17 @@ def prepare_review_packets(
     db_path: Path,
     records_dir: Path,
     output_path: Path,
-    target_region: str = "CN_MAINLAND",
+    target_region: str | None = None,
     target_locale: str | None = None,
     policy_path: Path | None = None,
     mode: str = "glossary_fts",
-    direction: str = "en_to_zh",
+    direction: str | None = None,
+    workspace: Path | None = None,
 ) -> dict[str, Any]:
     """Write all observed items and their controlled evidence atomically."""
-    direction = normalize_audit_direction(direction)
+    direction, target_region, target_locale, policy_path = resolve_retrieval_options(
+        workspace, direction, target_region, target_locale, policy_path
+    )
     policy = load_authority_policy(policy_path, target_region)
     with read_index(db_path) as db:
         snapshot = snapshot_hash(db)
