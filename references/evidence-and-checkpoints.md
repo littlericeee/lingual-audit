@@ -35,14 +35,14 @@ All runtime files live inside the external workspace (`--workspace <dir>`):
 - **Minimum coverage unit**: `menu_id × page_id × state_id × language`. Control observations attach beneath each state with a stable `item_id` or `control_id` decoupled from display text or DOM row index.
 - **Observation status (`en_status` / `zh_status`)**:
   - `observed`: Verbatim text observed on screen (must be non-empty).
-  - `missing_or_raw_key`: Target text is missing or exposes a raw i18n key (for example, `fx.spot.settlement_instruction`); record the raw key verbatim.
+  - `missing_or_raw_key`: Target text is missing or exposes a raw i18n key (for example, `order.ship.print_label`); record the raw key verbatim.
   - `not_observed`: Not yet inspected or unreachable.
   - `single_language_embedded`: Confirmed single-language embedded iframe or component.
   - `pairing_pending`: Bilingual pairing across English and the target locale is ambiguous and awaits verification.
 - **Coverage status (`coverage_status`)**:
   - `registered_only`: Entry discovered in navigation or DOM, not yet opened.
   - `fully_inspected`: All safe states and static options verified to the end.
-  - `partially_inspected`: Some controls or options inspected; remaining gaps documented with blocker reasons.
+  - `partially_inspected`: Default landing snapshot or some controls/options inspected; remaining gaps documented with blocker reasons.
   - `blocked`: Cannot be safely inspected (for example, permission limit, auto-save risk without isolation, reset failure, or 0 items matched by built-in selectors).
 - **Strict denominator rule**: Never count `blocked` or `skipped` units as completed coverage.
 
@@ -55,4 +55,4 @@ All runtime files live inside the external workspace (`--workspace <dir>`):
 - **Atomic writes**: Every JSON and SQLite write uses same-directory temporary file staging, `fsync`, and atomic `os.replace()` under a single-writer convention (which matters on Windows and WSL DrvFS mounts).
 - **Safe resume**: Run `lingual-audit run resume --workspace <dir>` after any interruption:
   1. Any task unit left in `running` state is reset to `pending` with a reminder to re-check clean UI state. Never replay interrupted synthetic input actions automatically.
-  2. Corpus manifest and snapshot hashes are checked. If reference documents or policies changed, downstream reviews are flagged for re-validation so stale conclusions cannot stay in place silently.
+  2. Corpus manifest, parser version, and applicability snapshot hashes are checked and synced against `run.json`. If reference documents, parser rules, or policies changed, downstream reviews are flagged for re-validation so stale conclusions cannot stay in place silently.
