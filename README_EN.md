@@ -2,7 +2,7 @@
 
 # lingual-audit
 
-Domain-agnostic bidirectional bilingual UI audit Agent Skill and local hybrid RAG CLI for complex web systems
+Domain-agnostic bidirectional bilingual UI audit Agent Skill and policy-scoped local hybrid RAG CLI for complex web systems
 
 [![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Agent Skill](https://img.shields.io/badge/Agent%20Skill-Self--Contained-blue.svg)](SKILL.md)
@@ -17,7 +17,7 @@ Domain-agnostic bidirectional bilingual UI audit Agent Skill and local hybrid RA
 
 </div>
 
-`lingual-audit` pairs a self-contained Agent Skill with a local retrieval CLI for bidirectional bilingual UI audits on complex web systems. It works from English source to Chinese copy by default, and also in reverse from Chinese source to English copy: the workflow inventories visible UI labels from a running app, checks them against your glossaries and cached web sources, and exports a color-coded 6-column Excel workbook incrementally as each module finishes.
+`lingual-audit` pairs a self-contained Agent Skill with a policy-scoped local hybrid RAG CLI for bidirectional bilingual UI audits on complex web systems. It works from English source to Chinese copy by default, and also in reverse from Chinese source to English copy: the workflow inventories visible UI labels from a running app, checks them against your glossaries and cached web evidence through local retrieval, and exports a color-coded 6-column Excel workbook incrementally as each module finishes.
 
 Complex web apps across e-commerce fulfillment, SaaS, healthcare, manufacturing, finance, and developer tooling accumulate thousands of mistranslations, inconsistent labels, and raw i18n keys over time. Auditing them by hand takes weeks, while handing reference PDFs straight to an LLM often misses short acronyms, invents citations, drifts across menus, and triggers auto-save requests during form clicks. `lingual-audit` separates language judgment from deterministic lookup, citation checks, and spreadsheet verification.
 
@@ -33,12 +33,11 @@ Complex web apps across e-commerce fulfillment, SaaS, healthcare, manufacturing,
 
 ## What it does
 
+- **Policy-scoped local hybrid RAG (BYOG + cached web evidence)**: Every workspace opens with an empty corpus slot ready for your own PDF, HTML, Excel, or CSV glossaries without external vector stores or API keys. When local terms are missing, the agent can cache verified web excerpts locally under the same hash checks. Retrieval queries with the source language alone so existing target mistranslations never skew recall, combining exact glossary lookup, full-text and CJK bigram matching, and UI context (with NFKC normalization to fix broken Kangxi radicals in PDFs), then screening domain, region, locale, and bilingual support before ranking local glossaries (L1), cached web sources (L2), and authority level—exposing same-scope conflicts openly while blocking single-language edits.
+- **Packet-bound anti-hallucination and controlled fallback**: Every citation must match a real excerpt hash and observed location inside that item's controlled packet, blocking fabricated references and cross-item mix-ups. Reviews fall back to L3 LLM semantic judgment only when neither local nor cached web evidence provides a bilingual standard, marking that rationale explicitly.
 - **Bidirectional audit modes**: Audits Chinese UI copy against English labels by default, or reverses the direction to audit English copy against Chinese labels (matching Chinese glossaries and field codes first, while enforcing the same ban on single-language justifications).
 - **Mandatory suggestions for every non-keep verdict**: Whenever an item is anything other than "Keep" (`保留`), the suggestion column must stay non-empty. The model infers a fitting translation from the source text and context for missing, pending, or monolingual items, and picks one top candidate when authoritative sources conflict.
-- **Bring your own glossary plus cached web evidence**: Every workspace opens with an empty corpus slot ready for your own PDF, HTML, Excel, or CSV glossaries without code changes. When local terms are missing, the agent can search the web, save the source URL and verbatim excerpt locally, and run the same hash checks ranked by domain tier.
-- **Three-tier evidence order**: Reviews check local glossaries first (L1), fall back to cached web sources (L2), and rely on LLM semantic judgment only when neither provides an external bilingual standard (flagged explicitly in the rationale column).
 - **Incremental per-module delivery**: Each finished menu module writes to disk and appends its sheet right away instead of waiting for hundreds of views to finish.
-- **Offline retrieval and packet-bound verification**: Multi-format parsers store verbatim and NFKC-normalized text (cleaning up stray Kangxi radicals common in PDFs) alongside exact short-acronym matching, then lock every review citation against its item packet before export.
 - **Experimental Playwright explorer with network isolation**: The built-in crawler handles pages with standard semantic attributes across three depth levels, reports empty pages honestly as blocked instead of fully inspected, and isolates outbound writes during probing; for custom DOMs, drive collection through your host browser tool or JSON inventories.
 - **Color-coded, formula-safe Excel output**: Produces one worksheet per menu with six distinct verdict fill colors, plain-text protection so formula-like labels stay literal strings, and automatic read-back verification after every export.
 
@@ -238,7 +237,7 @@ Open `/tmp/lingual-audit-demo/audit.xlsx` to inspect the color-coded menu sheets
 In multi-region products, a `zh-HK` label and a `zh-CN` standard (or `en-GB` vs `en-US` spelling) are often valid regional variants, and a single-language source explains what a concept means without authorizing target UI copy (`en_only` under `en-to-zh`; `zh_only` under `zh-to-en`). Checking `(domain, region, target_locale, language_scope)` before comparing `normative_precedence` avoids false overrides and keeps real source conflicts visible.
 
 **Start with exact glossaries, SQLite FTS5, and CJK bigrams before adding dense vectors.**
-UI strings are short: acronyms like `SKU` or `SLA` or two-character Chinese terms. Embeddings drift on short labels, and SQLite's built-in `trigram` tokenizer cannot match queries shorter than three characters. A single-file SQLite index with exact channels and CJK bigrams runs offline with no external services or API keys, and produces repeatable test results. An RRF vector hook is included for teams that want to benchmark hybrid embeddings against a Golden Set.
+UI strings are short: acronyms like `SKU` or `SLA` or two-character Chinese terms. Embeddings drift on short labels, and SQLite's built-in `trigram` tokenizer cannot match queries shorter than three characters. A single-file SQLite index with exact channels and CJK bigrams runs offline with no external services or API keys, and produces repeatable test results. The repository also includes a leak-free Golden Set harness split by concept family (`dev` vs `holdout`) to score recall, citation integrity, conflict detection, and abstention precision alongside a three-arm RRF vector ablation hook.
 
 **Isolate `thorough` input probes in a throwaway Playwright context.**
 Skipping the Submit button does not prevent backend writes. Modern web forms routinely send `POST` or `PUT` auto-save requests on `input`, `change`, `blur`, or debounced timers. Blocking HTTP and WebSocket traffic (`playwright>=1.48`) for the entire lifetime of an isolated probe context and destroying that context afterward prevents any outbound write. Hosts without request interception skip synthetic input probes automatically.
