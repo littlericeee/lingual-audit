@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import tempfile
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -13,7 +15,6 @@ from lingual_audit.contracts import (
     CONTRACT_VERSION,
     ContractValidationError,
     normalize_audit_direction,
-    sha256_file,
     validate_payload,
 )
 
@@ -153,9 +154,6 @@ def init_workspace(
     """Initialize an external audit workspace with empty BYOG corpus slot and default authority policy."""
     direction = normalize_audit_direction(audit_direction)
     ws = workspace.resolve()
-    for sub in ("records/pages", "corpus/raw", "corpus/normalized", "deliverables"):
-        (ws / sub).mkdir(parents=True, exist_ok=True)
-
     now = utc_now_iso()
     run_state: dict[str, Any] = {
         "contract_version": CONTRACT_VERSION,
@@ -176,12 +174,27 @@ def init_workspace(
             "app_label": app_label,
             "industry_label": industry_label,
             "role_alias": role_alias,
-            "declared_menus": declared_menus or ["ALL_VISIBLE_MENUS"],
+            "declared_menus": declared_menus if declared_menus is not None else ["ALL_VISIBLE_MENUS"],
             "allow_synthetic_input": depth == "thorough",
             "network_isolation_required": True,
         },
         "task_units": [],
     }
+
+    if (ws / "run.json").exists():
+        existing = load_run_state(ws)
+        conflicts = [
+            key for key in ("run_id", "depth", "target_region", "target_locale", "policy_version")
+            if existing[key] != run_state[key]
+        ]
+        if existing.get("audit_direction", "en_to_zh") != direction:
+            conflicts.append("audit_direction")
+        for key in ("app_label", "industry_label", "declared_menus"):
+            if existing["scope"].get(key, "general") != run_state["scope"][key]:
+                conflicts.append(key)
+        if conflicts:
+            raise ValueError(f"Existing run configuration differs: {', '.join(conflicts)}")
+        return existing
 
     errors = validate_payload("run", run_state)
     if errors:
@@ -201,7 +214,8 @@ def init_workspace(
         target_region=target_region,
     )
 
-    atomic_write_json(ws / "run.json", run_state)
+    for sub in ("records/pages", "corpus/raw", "corpus/normalized", "deliverables"):
+        (ws / sub).mkdir(parents=True, exist_ok=True)
     if not (ws / "corpus" / "manifest.json").exists():
         atomic_write_json(ws / "corpus" / "manifest.json", empty_manifest)
     if not (ws / "corpus" / "authority_policy.json").exists():
@@ -218,6 +232,7 @@ def init_workspace(
         ws / "progress.md",
         _render_progress(run_state, "Initialized empty BYOG corpus slot, default policy, and run checkpoints."),
     )
+    atomic_write_json(ws / "run.json", run_state)
     return run_state
 
 
@@ -269,6 +284,7 @@ def compute_workspace_status(workspace: Path) -> dict[str, Any]:
         "run_id": run_state["run_id"],
         "phase": run_state["phase"],
         "depth": run_state["depth"],
+        "audit_direction": run_state.get("audit_direction", "en_to_zh"),
         "industry_label": run_state["scope"].get("industry_label", "general"),
         "target_region": run_state["target_region"],
         "target_locale": run_state["target_locale"],
@@ -304,13 +320,28 @@ def resume_workspace(workspace: Path) -> dict[str, Any]:
 
     drift_warnings: list[str] = []
     manifest_path = ws / "corpus" / "manifest.json"
-    if manifest_path.is_file() and run_state.get("corpus_snapshot_hash"):
-        actual_hash = sha256_file(manifest_path)
-        if actual_hash != run_state["corpus_snapshot_hash"]:
-            drift_warnings.append(
-                f"Corpus manifest hash drift detected (recorded={run_state['corpus_snapshot_hash'][:12]}, "
-                f"actual={actual_hash[:12]}). Downstream reviews must be re-validated."
-            )
+    recorded = run_state.get("corpus_snapshot_hash")
+    index_path = ws / "corpus" / "index.sqlite"
+    if recorded or index_path.is_file():
+        from lingual_audit.corpus import compute_corpus_snapshot_hash
+
+        actual = None
+        try:
+            actual = compute_corpus_snapshot_hash(manifest_path)
+            if recorded and actual != recorded:
+                drift_warnings.append("Corpus manifest hash drift detected; re-validate downstream reviews.")
+        except (OSError, ValueError) as exc:
+            drift_warnings.append(f"Corpus manifest hash drift check failed: {exc}")
+        if index_path.is_file():
+            try:
+                with closing(sqlite3.connect(f"{index_path.as_uri()}?mode=ro", uri=True)) as db:
+                    row = db.execute(
+                        "SELECT value FROM metadata WHERE key = 'corpus_snapshot_hash'"
+                    ).fetchone()
+                if row != (recorded or actual,):
+                    drift_warnings.append("Corpus index snapshot hash differs from the workspace snapshot.")
+            except sqlite3.Error as exc:
+                drift_warnings.append(f"Corpus index snapshot check failed: {exc}")
 
     if requeued_units:
         save_run_state(

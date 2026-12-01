@@ -1,5 +1,5 @@
 {
-  "contract_version": "1.0.0",
+  "contract_version": "1.1.0",
   "cli_entrypoint": "lingual-audit",
   "exit_codes": {
     "0": "success",
@@ -38,8 +38,7 @@
       "summary": "Initialize, inspect, or safely resume an external audit workspace with atomic checkpointing and Markdown views."
     },
     "corpus": {
-      "status": "planned",
-      "planned_phase": "phase_1",
+      "status": "implemented",
       "subcommands": ["add-web", "ingest", "index"],
       "add_web_options": {
         "--manifest": "Required corpus manifest path.",
@@ -60,38 +59,32 @@
     },
     "retrieve": {
       "options": { "--direction": "en-to-zh (default) or zh-to-en; underscores are also accepted. Default target locale is zh-CN or en-US respectively." },
-      "status": "planned",
-      "planned_phase": "phase_1",
+      "status": "implemented",
       "summary": "Query SQLite glossary + FTS5 (+ optional vector) using UI context and emit controlled evidence bundles."
     },
     "review": {
-      "status": "planned",
-      "planned_phase": "phase_1",
-      "subcommands": ["prepare", "ingest", "validate", "consistency"],
+      "status": "implemented",
+      "subcommands": ["prepare", "validate", "consistency"],
       "prepare_options": { "--direction": "en-to-zh (default) or zh-to-en; underscores are also accepted. Default target locale is zh-CN or en-US respectively." },
       "validate_options": {
         "--packets": "Optional prepared packets.json path; defaults to <records-dir>/packets.json when present."
       },
-      "summary": "Prepare evidence packets for host LLM review, ingest decisions, verify citation integrity, and run concept-scoped cross-menu consistency checks."
+      "summary": "Prepare evidence packets for host LLM review, verify citation integrity, and run concept-scoped cross-menu consistency checks."
     },
     "export": {
-      "status": "planned",
-      "planned_phase": "phase_1",
+      "status": "implemented",
       "summary": "Export 6-column color-coded formula-safe Excel workbook with optional summary sheets and read-back verification."
     },
     "verify": {
-      "status": "planned",
-      "planned_phase": "phase_1",
+      "status": "implemented",
       "summary": "Verify end-to-end delivery integrity, workbook read-back, row hashes, and coverage reconciliation."
     },
     "evaluate": {
-      "status": "planned",
-      "planned_phase": "phase_1",
+      "status": "implemented",
       "summary": "Run golden-set evaluation and ablation comparisons across retrieval modes."
     },
     "explore": {
-      "status": "planned",
-      "planned_phase": "phase_2",
+      "status": "implemented",
       "summary": "Run policy-constrained Playwright bilingual UI discovery with network isolation during thorough synthetic input probes."
     }
   }

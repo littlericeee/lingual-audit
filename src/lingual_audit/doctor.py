@@ -125,6 +125,7 @@ def collect_doctor_report() -> dict[str, Any]:
         sqlite_info["fts5_available"]
         and core_modules["jsonschema"]["available"]
         and core_modules["pdfplumber"]["available"]
+        and core_modules["bs4"]["available"]
         and core_modules["openpyxl"]["available"]
     )
 

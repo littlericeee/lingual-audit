@@ -66,6 +66,7 @@ def test_offline_synthetic_demo_pipeline(tmp_path: Path, direction: str) -> None
         assert all(b["audit_direction"] == direction and b["query"]["target_locale"] == locale
                    for b in bundles)
     run(sys.executable, str(REPO_ROOT / "examples/build_demo_review.py"), str(packets), str(review))
+    assert json.loads(review.read_text(encoding="utf-8"))["contract_version"] == "1.1.0"
     rows = json.loads(review.read_text(encoding="utf-8"))["reviews"]
     field = "suggested_en" if options else "suggested_zh"
     for row in rows:

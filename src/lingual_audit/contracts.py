@@ -10,7 +10,7 @@ from typing import Any
 import jsonschema
 from jsonschema import Draft202012Validator
 
-CONTRACT_VERSION = "1.0.0"
+CONTRACT_VERSION = "1.1.0"
 AUDIT_DIRECTIONS = ("en_to_zh", "zh_to_en")
 
 
@@ -167,7 +167,9 @@ def _build_validator(kind: str, root: Path | None = None) -> Draft202012Validato
         return Draft202012Validator(schema, resolver=resolver)
 
 
-def _check_semantic_invariants(kind: str, payload: dict[str, Any]) -> list[str]:
+def _check_semantic_invariants(
+    kind: str, payload: dict[str, Any], *, historical_delivery: bool
+) -> list[str]:
     errors: list[str] = []
 
     if kind == "menu_map" and payload.get("artifact_kind") != "menu_map":
@@ -244,10 +246,21 @@ def _check_semantic_invariants(kind: str, payload: dict[str, Any]) -> list[str]:
                 errors.append(
                     f"Review {iid} has verdict={verdict!r} without substantive business_rationale"
                 )
-            if verdict != "保留" and not (rec[suggestion] or "").strip():
+            legacy_nullable = (
+                historical_delivery and payload["contract_version"] == "1.0.0"
+                and target == "zh" and verdict != "建议修改" and rec[suggestion] is None
+            )
+            if verdict != "保留" and not legacy_nullable and not (rec[suggestion] or "").strip():
                 errors.append(f"Review {iid} has verdict={verdict!r} but {suggestion} is empty")
-            if verdict == "建议修改" and not rec.get("evidence_refs"):
-                errors.append(f"Review {iid} has verdict='建议修改' but evidence_refs is empty")
+            if verdict == "建议修改":
+                if rec.get("review_basis") == "llm_semantic_judgment":
+                    if "[LLM 语义判断]" not in rationale:
+                        errors.append(f"Review {iid} requires [LLM 语义判断] in business_rationale")
+                elif not rec["evidence_refs"]:
+                    errors.append(f"Review {iid} has verdict='建议修改' but evidence_refs is empty")
+                if any(ref.get("support_type", "bilingual_equivalent") != "bilingual_equivalent"
+                       for ref in rec["evidence_refs"]):
+                    errors.append(f"Review {iid}: monolingual evidence cannot authorize 建议修改")
 
     if kind == "delivery":
         direction = normalize_audit_direction(payload.get("audit_direction"))
@@ -278,7 +291,9 @@ def _check_semantic_invariants(kind: str, payload: dict[str, Any]) -> list[str]:
     return errors
 
 
-def validate_payload(kind: str, payload: Any, root: Path | None = None) -> list[str]:
+def validate_payload(
+    kind: str, payload: Any, root: Path | None = None, *, historical_delivery: bool = False
+) -> list[str]:
     """Validate a decoded JSON payload and return a list of validation errors (empty if valid)."""
     validator = _build_validator(kind, root=root)
     errors: list[str] = []
@@ -286,7 +301,7 @@ def validate_payload(kind: str, payload: Any, root: Path | None = None) -> list[
         loc = ".".join(str(p) for p in err.path) or "<root>"
         errors.append(f"{loc}: {err.message}")
     if not errors and isinstance(payload, dict):
-        errors.extend(_check_semantic_invariants(kind, payload))
+        errors.extend(_check_semantic_invariants(kind, payload, historical_delivery=historical_delivery))
     return errors
 
 

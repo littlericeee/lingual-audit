@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from lingual_audit.contracts import sha256_file
+from lingual_audit.corpus import compute_corpus_snapshot_hash
 from lingual_audit.state import (
     atomic_write_text,
     init_workspace,
@@ -56,8 +56,9 @@ def test_atomic_write_cleans_temp_file_after_replace_error(tmp_path: Path, monke
 def test_resume_detects_corpus_manifest_snapshot_drift(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     state = init_workspace(ws, "RUN-20261127-7002", "Sanitized Demo")
-    state["corpus_snapshot_hash"] = sha256_file(ws / "corpus" / "manifest.json")
+    state["corpus_snapshot_hash"] = compute_corpus_snapshot_hash(ws / "corpus" / "manifest.json")
     save_run_state(ws, state, "Pinned snapshots.")
+    assert resume_workspace(ws)["safe_to_continue"]
     (ws / "corpus" / "manifest.json").write_text("{}\n", encoding="utf-8")
 
     resumed = resume_workspace(ws)

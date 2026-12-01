@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from pathlib import Path
+from shutil import copyfile
 
 import pytest
 
@@ -87,3 +89,33 @@ def test_populate_embeddings_handles_empty_index(tmp_path: Path) -> None:
     build_sqlite_index(normalized, db_path)
     result = populate_embeddings(db_path, HashedNgramEmbedder(dimension=32))
     assert result["glossary_embeddings"] == result["chunk_embeddings"] == 0
+
+
+@pytest.mark.parametrize("failure", ["glossary_count", "chunk_count", "metadata"])
+def test_failed_rebuild_preserves_both_vector_tables_and_metadata(vector_db, tmp_path, failure):
+    path = tmp_path / "index.sqlite"
+    copyfile(vector_db, path)
+
+    def snapshot():
+        with closing(sqlite3.connect(path)) as db:
+            return [db.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+                    for table in ("glossary_embeddings", "chunk_embeddings", "metadata")]
+
+    class WrongCount(HashedNgramEmbedder):
+        calls = 0
+
+        def embed_texts(self, texts, *, is_query=False):
+            self.calls += 1
+            vectors = super().embed_texts(texts, is_query=is_query)
+            if (self.calls, failure) in {(1, "glossary_count"), (2, "chunk_count")}:
+                return vectors[:-1]
+            return vectors
+
+    if failure == "metadata":
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("""CREATE TRIGGER reject_model BEFORE INSERT ON metadata
+                          BEGIN SELECT RAISE(ABORT, 'metadata write failed'); END""")
+    before = snapshot()
+    with pytest.raises(sqlite3.IntegrityError if failure == "metadata" else ValueError):
+        populate_embeddings(path, WrongCount(8))
+    assert snapshot() == before

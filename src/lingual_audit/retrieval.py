@@ -121,6 +121,7 @@ def supports_translation(candidate: dict[str, Any], direction: str = "en_to_zh")
     return (
         candidate["applicability"] == "in_scope"
         and candidate["support_type"] == "bilingual_equivalent"
+        and bool({"exact_glossary", "alias_glossary"}.intersection(candidate["channels"]))
         and bool(normalize_text(candidate.get(f"candidate_{target}")))
     )
 
@@ -234,7 +235,7 @@ def _recall(
         for row in db.execute(
             """
             SELECT glossary_id FROM glossary_entries
-            WHERE (? != '' AND zh_normalized = ?)
+            WHERE (? != '' AND normalize_text(zh_normalized) = ?)
                OR (? != '' AND normalize_text(field_code) = ?)
                OR (? != '' AND normalize_text(field_code) = ?)
             """,
@@ -282,23 +283,43 @@ def _recall(
         ),
         ("chunk", "chunks_fts", "chunk_id", "text_normalized", "text_normalized", "cjk_bigrams"),
     ):
-        if words and (not reverse or kind == "chunk"):
+        reverse_glossary = reverse and kind == "glossary"
+        if reverse_glossary:
+            # Tokenize the source label only. English shown as the current translation
+            # is not a recall signal in a Chinese-source audit.
+            latin = re.findall(r"[a-z0-9]+", zh)
+            clauses = [_phrase([token]) for token in latin]
+            if primary_bigrams:
+                clauses.append(f"zh_bigrams : {_phrase(primary_bigrams)}")
+            expression = f"({' OR '.join(clauses)})" if clauses else ""
+            context_columns = "{zh_bigrams definition_normalized}"
+        elif words:
             expression = f"{text_columns} : {_phrase(words)}"
+        else:
+            expression = ""
+        if expression:
             for evidence_id, rank in _fts_ranks(db, table, key, expression).items():
                 hits[kind, evidence_id]["fts_bm25"] = rank
-            if context_phrases:
-                contextual_match = (
-                    f"{expression} AND {context_columns} : ({' OR '.join(context_phrases)})"
-                )
-                contextual_ranks.update(
-                    ((kind, eid), rank)
-                    for eid, rank in _fts_ranks(db, table, key, contextual_match).items()
-                )
         if primary_bigrams:
             for evidence_id, rank in _bigram_ranks(
                 db, table, key, bigram_column, primary_bigrams
             ).items():
                 hits[kind, evidence_id]["cjk_bigram"] = rank
+        if context_phrases and (expression or reverse_glossary) and any(k == kind for k, _ in hits):
+            phrases = context_phrases
+            if reverse_glossary:
+                bigram_phrases = [_phrase(grams) for label in context if (grams := cjk_bigrams(label))]
+                phrases = list(dict.fromkeys([*phrases, *bigram_phrases]))
+            contextual_match = f"{context_columns} : ({' OR '.join(phrases)})"
+            # Exact reverse SQL hits can lack FTS tokens in older indexes.
+            # Context only ranks recalled IDs and never introduces a candidate.
+            if not reverse_glossary:
+                contextual_match = f"{expression} AND {contextual_match}"
+            contextual_ranks.update(
+                ((kind, eid), rank)
+                for eid, rank in _fts_ranks(db, table, key, contextual_match).items()
+                if (kind, eid) in hits
+            )
         if secondary_bigrams and any(hit_kind == kind for hit_kind, _ in hits):
             expression = (
                 f"{bigram_column} : ({' AND '.join(_phrase([g]) for g in secondary_bigrams)})"
@@ -318,12 +339,14 @@ def _source_rows(
     direction: str = "en_to_zh",
 ) -> Iterator[sqlite3.Row]:
     locale_column = "d.target_locale" if direction == "zh_to_en" else "e.target_locale"
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(documents)")}
+    tier_column = "d.source_tier" if "source_tier" in columns else "'l1_local'"
     table, key, text = (
         (
             "glossary_entries",
             "glossary_id",
             (
-                "en_term, zh_term, definition, field_code, excerpt,"
+                "en_term, zh_term, en_aliases_json, definition, field_code, excerpt,"
                 " pairing_verified, NULL AS heading_path_json"
             ),
         )
@@ -332,7 +355,7 @@ def _source_rows(
             "document_chunks",
             "chunk_id",
             (
-                "NULL AS en_term, NULL AS zh_term, NULL AS definition,"
+                "NULL AS en_term, NULL AS zh_term, NULL AS en_aliases_json, NULL AS definition,"
                 " NULL AS field_code, text_verbatim AS excerpt, 0 AS pairing_verified, heading_path_json"
             ),
         )
@@ -345,8 +368,9 @@ def _source_rows(
             SELECT e.{key} AS evidence_id, e.doc_id, e.doc_version, e.domain_tags_json,
                    {locale_column} AS target_locale, e.region_scope, e.normative_level, e.support_type,
                    e.locator_json, e.excerpt_hash,
-                   d.publisher, d.title, d.short_citation, d.language_scope, d.canonical_group,
-                   {text}
+                   d.publisher, d.title, COALESCE(NULLIF(d.short_citation, ''), d.doc_id) AS short_citation,
+                   d.language_scope, d.canonical_group,
+                   {tier_column} AS source_tier, {text}
             FROM {table} AS e JOIN documents AS d ON d.doc_id = e.doc_id
             WHERE e.{key} IN ({placeholders})
             """,
@@ -388,6 +412,7 @@ def _rank_candidates(
     context_words = set(_WORD.findall(context)) | set(cjk_bigrams(context))
     context_words.difference_update(_WORD.findall(normalize_text(query[f"{source}_text"])))
     observed_target = normalize_text(query[f"{target}_text"])
+    observed_source = normalize_text(query[f"{source}_text"])
     ranked = []
     for kind in ("glossary", "chunk"):
         ids = [evidence_id for source_kind, evidence_id in hits if source_kind == kind]
@@ -412,6 +437,14 @@ def _rank_candidates(
             ):
                 continue
             ranks = hits[kind, evidence_id]
+            if observed_source and kind == "glossary":
+                if normalize_text(row[f"{source}_term"]) == observed_source:
+                    ranks.setdefault("exact_glossary", 1)
+                elif source == "en" and any(
+                    normalize_text(alias) == observed_source
+                    for alias in json.loads(row["en_aliases_json"] or "[]")
+                ):
+                    ranks.setdefault("alias_glossary", 1)
             score = sum(1 / (_RRF_K + rank) for rank in ranks.values())
             source_context = normalize_text(
                 " ".join(
@@ -438,6 +471,7 @@ def _rank_candidates(
                 secondary_match = bool(observed_target) and normalize_text(term) == observed_target
             sort_key = (
                 _SCOPE_ORDER.index(scope),
+                scope == "in_scope" and row["source_tier"] != "l1_local",
                 precedence.index(tier) if tier in precedence else len(precedence),
                 -score,
                 "exact_glossary" not in ranks,
@@ -482,9 +516,11 @@ def _rank_candidates(
         group = candidate["canonical_group"]
         term = normalize_text(candidate[candidate_field])
         if group and term:
-            if (group, term) in seen_mirrors:
+            # A partial match from a mirror must not hide a direct translation.
+            mirror = (group, term, supports_translation(candidate, direction))
+            if mirror in seen_mirrors:
                 continue
-            seen_mirrors.add((group, term))
+            seen_mirrors.add(mirror)
         candidates.append(candidate)
     return candidates, effective_mode
 

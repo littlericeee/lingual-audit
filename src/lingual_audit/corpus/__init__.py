@@ -20,14 +20,15 @@ from lingual_audit.contracts import (
     validate_payload,
 )
 from lingual_audit.sanitize import is_forbidden_secret_path
+from lingual_audit.state import atomic_write_json, load_run_state
 
 from .parsers import parse_document
 from .storage import build_sqlite_index as build_sqlite_index
-from .storage import json_line, staged_path
+from .storage import document_source_tier, json_line, staged_path
 from .web import add_web_evidence as add_web_evidence
 from .web import resolve_web_normative_level as resolve_web_normative_level
 
-PARSER_VERSION = "1.0.0"
+PARSER_VERSION = "1.1.0"
 
 # Frozen SQLite schema & public API contract shared between Worker 1 (corpus) and Worker 2 (retrieval/review):
 # Tables created in index.sqlite by build_sqlite_index():
@@ -36,7 +37,7 @@ PARSER_VERSION = "1.0.0"
 #   2. documents(doc_id TEXT PRIMARY KEY, title TEXT, short_citation TEXT, publisher TEXT,
 #                doc_version TEXT, effective_date TEXT, format TEXT, file_sha256 TEXT,
 #                language_scope TEXT, target_locale TEXT, domain_tags_json TEXT, region_scope TEXT,
-#                normative_level TEXT, content_kind TEXT, canonical_group TEXT)
+#                normative_level TEXT, content_kind TEXT, canonical_group TEXT, source_tier TEXT)
 #   3. glossary_entries(glossary_id TEXT PRIMARY KEY, doc_id TEXT, doc_version TEXT,
 #                       en_term TEXT, en_normalized TEXT, en_aliases_json TEXT,
 #                       zh_term TEXT, zh_normalized TEXT, target_locale TEXT, definition TEXT,
@@ -54,16 +55,7 @@ PARSER_VERSION = "1.0.0"
 #      - indexed columns: glossary_id UNINDEXED, doc_id UNINDEXED, en_normalized, aliases_normalized, zh_bigrams, definition_normalized
 
 
-def ingest_corpus(manifest_path: Path, output_dir: Path) -> dict[str, Any]:
-    """Parse PDF/HTML/XLSX/CSV corpus files declared in manifest_path into normalized JSONL artifacts.
-
-    Handles an empty documents list cleanly (BYOG workspace before user adds domain files).
-    Must write:
-      - output_dir / 'manifest.resolved.json' (with computed file_sha256 and corpus_snapshot_hash)
-      - output_dir / 'glossary_entries.jsonl'
-      - output_dir / 'document_chunks.jsonl'
-      - output_dir / 'unverified_pairings.jsonl'
-    """
+def _resolve_manifest(manifest_path: Path, *, for_ingest: bool) -> tuple[dict[str, Any], list[Path]]:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if errors := validate_payload("corpus_manifest", manifest):
         raise ContractValidationError(errors)
@@ -80,20 +72,47 @@ def ingest_corpus(manifest_path: Path, output_dir: Path) -> dict[str, Any]:
             or is_forbidden_secret_path(path.relative_to(root))
         ):
             raise ValueError(f"Unsafe corpus path for {doc['doc_id']}")
-        actual_hash = sha256_file(path)
-        if (expected_hash := doc.get("file_sha256")) and expected_hash != actual_hash:
+        expected_hash = doc.get("file_sha256")
+        actual_hash = (
+            expected_hash if not for_ingest and not path.exists() and expected_hash
+            else sha256_file(path)
+        )
+        if for_ingest and expected_hash and expected_hash != actual_hash:
             raise ValueError(f"file_sha256 mismatch for {doc['doc_id']}")
         documents.append({**doc, "file_sha256": actual_hash})
         sources.append(path)
 
-    identities = [(doc["doc_id"], doc["doc_version"], doc["file_sha256"]) for doc in documents]
-    snapshot_hash = sha256_text(json.dumps([PARSER_VERSION, identities], ensure_ascii=False))
+    identities = [
+        {
+            **{key: doc.get(key) for key in (
+                "doc_id", "doc_version", "file_sha256", "format", "region_scope", "target_locale",
+                "language_scope", "normative_level", "content_kind", "canonical_group",
+            )},
+            "domain_tags": sorted(doc["domain_tags"]),
+            "xlsx_columns": doc.get("xlsx_columns", {}),
+            "source_tier": document_source_tier(doc),
+        }
+        for doc in documents
+    ]
+    snapshot_hash = sha256_text(json_line([PARSER_VERSION, identities]))
     resolved = {
         **manifest,
         "documents": documents,
         "parser_version": PARSER_VERSION,
         "corpus_snapshot_hash": snapshot_hash,
     }
+    return resolved, sources
+
+
+def compute_corpus_snapshot_hash(manifest_path: Path) -> str:
+    """Fingerprint parser inputs, using a pinned digest for unavailable source files."""
+    resolved, _ = _resolve_manifest(manifest_path, for_ingest=False)
+    return resolved["corpus_snapshot_hash"]
+
+
+def ingest_corpus(manifest_path: Path, output_dir: Path) -> dict[str, Any]:
+    """Parse and publish normalized documents, then pin their snapshot in the workspace."""
+    resolved, sources = _resolve_manifest(manifest_path, for_ingest=True)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     counts = dict.fromkeys(("glossary_entries", "document_chunks", "unverified_pairings"), 0)
@@ -109,8 +128,8 @@ def ingest_corpus(manifest_path: Path, output_dir: Path) -> dict[str, Any]:
                 kind: streams.enter_context(paths[kind].open("w", encoding="utf-8", newline="\n"))
                 for kind in counts
             }
-            for path, doc in zip(sources, documents, strict=True):
-                parsed = parse_document(path, doc, manifest["contract_version"])
+            for path, doc in zip(sources, resolved["documents"], strict=True):
+                parsed = parse_document(path, doc, resolved["contract_version"])
                 warnings.extend(parsed.warnings)
                 for entry in parsed.entries:
                     kind = (
@@ -125,4 +144,9 @@ def ingest_corpus(manifest_path: Path, output_dir: Path) -> dict[str, Any]:
         for kind, target in targets.items():
             os.replace(paths[kind], target)
 
+    workspace = manifest_path.resolve().parent.parent
+    if (workspace / "run.json").is_file():
+        run = load_run_state(workspace)
+        run["corpus_snapshot_hash"] = resolved["corpus_snapshot_hash"]
+        atomic_write_json(workspace / "run.json", run)
     return {**resolved, **counts, "warnings": warnings, "errors": []}

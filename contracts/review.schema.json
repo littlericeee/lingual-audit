@@ -58,6 +58,10 @@
             "description": "中文基准审译时，除“保留”外必须给出含非空白字符的建议英文。来源冲突时选最推荐的英文，缺少对译依据时按中文及界面上下文推测。"
           },
           "verdict": { "$ref": "common.schema.json#/$defs/verdict" },
+          "review_basis": {
+            "enum": ["external_evidence", "llm_semantic_judgment"],
+            "default": "external_evidence"
+          },
           "business_rationale": {
             "type": "string",
             "description": "Business-first rationale explaining why change/attention is needed, with brief citation tag. Mandatory non-empty whenever verdict != '保留'."
@@ -142,7 +146,7 @@
             "items": {
               "required": ["suggested_en"],
               "if": { "properties": { "verdict": { "not": { "const": "保留" } } } },
-              "then": { "properties": { "suggested_en": { "type": "string", "minLength": 1 } } }
+              "then": { "properties": { "suggested_en": { "type": "string", "pattern": "\\S" } } }
             }
           }
         }
@@ -151,9 +155,23 @@
         "properties": {
           "reviews": {
             "items": {
-              "required": ["suggested_zh"],
+              "required": ["suggested_zh"]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "contract_version": { "const": "1.1.0" } },
+        "not": { "required": ["audit_direction"], "properties": { "audit_direction": { "const": "zh_to_en" } } }
+      },
+      "then": {
+        "properties": {
+          "reviews": {
+            "items": {
               "if": { "properties": { "verdict": { "not": { "const": "保留" } } } },
-              "then": { "properties": { "suggested_zh": { "type": "string", "minLength": 1 } } }
+              "then": { "properties": { "suggested_zh": { "type": "string", "pattern": "\\S" } } }
             }
           }
         }

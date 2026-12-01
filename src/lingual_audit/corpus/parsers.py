@@ -132,10 +132,13 @@ class ParsedDocument:
     def add_entry(
         self, values: dict[str, str], locator: Record, excerpt: str, *, verified: bool = True
     ) -> None:
+        if self.document["language_scope"] == "zh_only":
+            text = "\t".join(values[key] for key in ("zh_term", "field_code", "definition")
+                             if values.get(key))
+            self.add_chunk(text, locator, locator.get("heading_path", []), locator.get("clause"))
+            return
         english = values.get("en_term", "")
         if not normalize_text(english):
-            return
-        if self.document["language_scope"] == "zh_only":
             return
         chinese = values.get("zh_term") or None
         if self.document["language_scope"] == "en_only" or not (chinese and chinese.strip()):
@@ -191,15 +194,16 @@ class ParsedDocument:
 
 def _term_rows(
     rows: Iterable[tuple[int, Sequence[Any]]],
-    mapping: dict[str, str],
+    document: Record,
 ) -> Iterator[tuple[int, list[str], dict[str, str]]]:
+    term = "zh_term" if document["language_scope"] == "zh_only" else "en_term"
     columns: dict[str, int] = {}
     header = []
     for row_index, row in rows:
         cells = list(map(_cell, row))
         if not columns:
-            columns = _columns(cells, mapping)
-            if columns.get("en_term") is None:
+            columns = _columns(cells, document.get("xlsx_columns", {}))
+            if term not in columns:
                 columns.clear()
             else:
                 header = [_keys(cell) for cell in cells]
@@ -207,7 +211,7 @@ def _term_rows(
         if [_keys(cell) for cell in cells] == header:
             continue
         values = {name: cells[index] for name, index in columns.items() if index < len(cells)}
-        if values.get("en_term", "").strip():
+        if values.get(term, "").strip():
             yield row_index, cells, values
 
 
@@ -216,7 +220,7 @@ def _add_spreadsheet_records(
     rows: Iterable[tuple[int, Sequence[Any]]],
     sheet_name: str,
 ) -> None:
-    for row_index, cells, values in _term_rows(rows, result.document.get("xlsx_columns", {})):
+    for row_index, cells, values in _term_rows(rows, result.document):
         populated = [index for index, cell in enumerate(cells, 1) if cell]
         first, last = map(get_column_letter, (populated[0], populated[-1]))
         locator = {
@@ -362,8 +366,9 @@ def _parse_html(path: Path, result: ParsedDocument) -> None:
                         1,
                     )
                 )
-                entries_before = len(result.entries)
-                for row_index, cells, values in _term_rows(rows, {}):
+                found_rows = False
+                for row_index, cells, values in _term_rows(rows, result.document):
+                    found_rows = True
                     locator = {
                         "format": "html",
                         "file_sha256": file_hash,
@@ -372,7 +377,7 @@ def _parse_html(path: Path, result: ParsedDocument) -> None:
                         "table_row": row_index,
                     }
                     result.add_entry(values, locator, "\t".join(cells))
-                if len(result.entries) == entries_before:
+                if not found_rows:
                     emit(child.get_text("\n"), anchor, extract_pairs=False)
             elif name in _HTML_BLOCKS:
                 emit(_html_text(child), anchor)
@@ -424,9 +429,7 @@ def _parse_pdf_page(
     text_tables = []
     for table in tables:
         rows = table.extract()
-        terms = list(_term_rows(enumerate(rows), {}))
-        if result.document["language_scope"] == "zh_only":
-            terms = []
+        terms = list(_term_rows(enumerate(rows), result.document))
         if terms or not borderless:
             text_tables.append((table, rows, terms))
 

@@ -7,7 +7,12 @@ import json
 from pathlib import Path
 from typing import Any
 
-from lingual_audit.contracts import normalize_audit_direction
+from lingual_audit.contracts import (
+    CONTRACT_VERSION,
+    ContractValidationError,
+    normalize_audit_direction,
+    validate_payload,
+)
 from lingual_audit.evaluate import predict_from_bundle
 from lingual_audit.state import atomic_write_json
 
@@ -98,8 +103,8 @@ def build_review(packets: dict[str, Any]) -> dict[str, Any]:
             }
         )
 
-    return {
-        "contract_version": packets["contract_version"],
+    review = {
+        "contract_version": CONTRACT_VERSION,
         **({"audit_direction": direction} if direction == "zh_to_en" else {}),
         "run_id": "RUN-20260101-0001-demo",
         "corpus_snapshot_hash": packets["corpus_snapshot_hash"],
@@ -107,6 +112,9 @@ def build_review(packets: dict[str, Any]) -> dict[str, Any]:
         "reviews": reviews,
         "consistency_findings": [],
     }
+    if errors := validate_payload("review", review):
+        raise ContractValidationError(errors)
+    return review
 
 
 def main() -> None:

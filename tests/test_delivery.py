@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 from zipfile import ZipFile
 
 import pytest
 from openpyxl import load_workbook
+from openpyxl.cell.rich_text import CellRichText
 from openpyxl.packaging.relationship import Relationship
 from openpyxl.styles import PatternFill
 from openpyxl.workbook.external_link.external import ExternalBook, ExternalLink
@@ -212,6 +214,76 @@ def test_verify_legacy_delivery_without_declared_direction(paths):
     del manifest["audit_direction"]
     _write_json(manifest_path, manifest)
     assert verify_delivery(book_path, manifest_path, review_path)["verified"]
+
+
+def test_null_suggestion_is_readable_only_for_historical_delivery(paths):
+    _, review_path, book_path, manifest_path = paths
+    manifest = export_workbook(*paths)
+    review = _read_json(review_path)
+    row = next(item for item in review["reviews"] if item["verdict"] == "缺译")
+    mapping = next(m for m in manifest["row_mappings"] if m["item_id"] == row["item_id"])
+    row["suggested_zh"] = None
+    book = load_workbook(book_path)
+    cells = book[mapping["sheet_name"]][mapping["row_number"]]
+    cells[3].value = CellRichText([""])
+    mapping["row_hash"] = sha256_text(json.dumps([str(c.value or "") for c in cells], ensure_ascii=False))
+    book.save(book_path)
+    book.close()
+    manifest.update(contract_version="1.0.0", workbook_sha256=sha256_file(book_path))
+    review["contract_version"] = "1.0.0"
+    _write_json(manifest_path, manifest)
+    _write_json(review_path, review)
+    assert verify_delivery(book_path, manifest_path, review_path)["verified"]
+    with pytest.raises(ContractValidationError, match="suggested_zh"):
+        export_workbook(*paths)
+    review["contract_version"] = "1.1.0"
+    _write_json(review_path, review)
+    assert not verify_delivery(book_path, manifest_path, review_path)["verified"]
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_publication_rolls_back_if_manifest_replace_fails(paths, monkeypatch, existing):
+    _, review_path, book_path, manifest_path = paths
+    if existing:
+        export_workbook(*paths)
+    old_book = book_path.read_bytes() if existing else None
+    old_manifest = manifest_path.read_bytes() if existing else None
+    review = _read_json(review_path)
+    review["reviews"][0]["en_text"] = "Changed label"
+    _write_json(review_path, review)
+    replace = os.replace
+
+    def fail_manifest(source, dest):
+        if dest == manifest_path:
+            assert book_path.exists() and book_path.read_bytes() != old_book
+            raise OSError("simulated manifest replacement failure")
+        replace(source, dest)
+
+    monkeypatch.setattr(os, "replace", fail_manifest)
+    with pytest.raises(OSError, match="manifest replacement"):
+        export_workbook(*paths)
+    assert (book_path.read_bytes() if book_path.exists() else None) == old_book
+    assert (manifest_path.read_bytes() if manifest_path.exists() else None) == old_manifest
+    assert set(book_path.parent.iterdir()) == ({book_path} if existing else set())
+
+
+def test_failed_rollback_retains_original_workbook_for_recovery(paths, monkeypatch):
+    _, _, book_path, manifest_path = paths
+    export_workbook(*paths)
+    original_book, original_manifest = book_path.read_bytes(), manifest_path.read_bytes()
+    replace = os.replace
+
+    def fail_publish_and_restore(source, destination):
+        if destination == manifest_path or Path(source).suffix == ".bak":
+            raise OSError("destination unavailable")
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", fail_publish_and_restore)
+    with pytest.raises(OSError, match="destination unavailable"):
+        export_workbook(*paths, include_summary_sheets=True)
+    backup, = book_path.parent.glob("*.bak")
+    assert backup.read_bytes() == original_book
+    assert manifest_path.read_bytes() == original_manifest
 
 
 def test_formula_like_ui_strings_remain_verbatim(paths: tuple[Path, Path, Path, Path]) -> None:

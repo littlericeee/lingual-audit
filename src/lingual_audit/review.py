@@ -20,12 +20,51 @@ from lingual_audit.retrieval import (
     read_index,
     retrieve_for_page,
     snapshot_hash,
+    supports_translation,
 )
+from lingual_audit.sanitize import is_forbidden_secret_path
 from lingual_audit.state import atomic_write_json
 
 
-def _page_paths(records_dir: Path) -> list[Path]:
-    return sorted((records_dir / "pages").glob("*.json"))
+def _page_paths(records_dir: Path) -> dict[Path, dict[str, Any] | None]:
+    root = records_dir.resolve()
+    on_disk = sorted((root / "pages").glob("*.json"))
+    menu_map_path = root / "menu-map.json"
+    paths: dict[Path, dict[str, Any] | None] = {}
+    if menu_map_path.exists():
+        menu_map = _read_json(menu_map_path)
+        if errors := validate_payload("menu_map", menu_map):
+            raise ContractValidationError(errors)
+        for menu in menu_map["menus"]:
+            relative = menu.get("page_record_path")
+            if not relative:
+                if menu.get("page_id"):
+                    raise ValueError(f"{menu['menu_id']}: missing page_record_path")
+                continue
+            path = root / relative
+            if path in paths or not path.is_file():
+                raise ValueError(f"Duplicate or missing declared page: {relative}")
+            paths[path] = menu
+        if orphans := set(on_disk) - paths.keys():
+            raise ValueError(f"Orphan page outside menu-map.json: {min(orphans).name}")
+    else:
+        paths = dict.fromkeys(on_disk)
+    for path in paths:
+        resolved = path.resolve()
+        if (not resolved.is_relative_to(root) or path.suffix != ".json"
+                or is_forbidden_secret_path(path) or is_forbidden_secret_path(resolved)):
+            raise ValueError(f"Unsafe page record path: {path.name}")
+    return paths
+
+
+def _read_page(path: Path, menu: dict[str, Any] | None) -> dict[str, Any]:
+    page = _read_json(path)
+    if errors := validate_payload("page_inventory", page):
+        raise ContractValidationError(errors)
+    if menu and (page["menu_id"] != menu["menu_id"]
+                 or (menu.get("page_id") and page["page_id"] != menu["page_id"])):
+        raise ValueError(f"{path.name}: page identity differs from menu-map.json")
+    return page
 
 
 def _read_json(path: Path) -> Any:
@@ -49,11 +88,8 @@ def prepare_review_packets(
         snapshot = snapshot_hash(db)
     paths = _page_paths(records_dir)
     packets = []
-    for path in paths:
-        page = _read_json(path)
-        errors = validate_payload("page_inventory", page)
-        if errors:
-            raise ContractValidationError(errors)
+    for path, menu in paths.items():
+        page = _read_page(path, menu)
         bundles = retrieve_for_page(
             db_path,
             path,
@@ -139,18 +175,22 @@ def _validation_result(
 
 def _observations(records_dir: Path, errors: list[str]) -> dict[str, list[dict[str, Any]]]:
     observed = defaultdict(list)
-    for path in _page_paths(records_dir):
+    try:
+        paths = _page_paths(records_dir)
+    except (OSError, ValueError) as exc:
+        errors.append(str(exc))
+        return observed
+    for path, menu in paths.items():
         try:
-            page = _read_json(path)
+            page = _read_page(path, menu)
         except (OSError, ValueError) as exc:
             errors.append(f"Failed to read {path}: {exc}")
             continue
-        page_errors = validate_payload("page_inventory", page)
-        if page_errors:
-            errors.extend(f"{path.name}: {error}" for error in page_errors)
-            continue
         for item in page["items"]:
-            observed[item["item_id"]].append(item)
+            observed[item["item_id"]].append({
+                **item, "menu_id": page["menu_id"], "page_id": page["page_id"],
+                "domain_tag": page["domain_tag"],
+            })
     return observed
 
 
@@ -180,23 +220,40 @@ def validate_reviews_against_index(
             packets_path = discovered_packets
 
     packets = None
-    allowed_citations: dict[str, set[tuple[str, str, str, str]]] | None = None
+    identity_fields = ("evidence_id", "doc_id", "doc_version", "excerpt_hash")
+    allowed_citations = {}
+    authoritative_citations = {}
+    semantic_allowed = set()
     if packets_path is not None:
         try:
             packets = _read_json(packets_path)
-            if packets.get("audit_direction", direction) != direction:
+            if packets.get("audit_direction", "en_to_zh") != direction:
                 errors.append("Prepared packets audit_direction differs from the review")
-            allowed_citations = {}
-            identity_fields = ("evidence_id", "doc_id", "doc_version", "excerpt_hash")
+            if "policy_version" in packets and packets["policy_version"] != review["policy_version"]:
+                errors.append("Prepared packets policy_version differs from the review")
             for packet in packets["items"]:
                 bundle = packet["evidence_bundle"]
-                if bundle.get("audit_direction", direction) != direction:
+                if bundle.get("audit_direction", "en_to_zh") != direction:
                     errors.append(f"{bundle['item_id']}: evidence bundle audit_direction differs from the review")
                 item_id = bundle["item_id"]
-                allowed = allowed_citations.setdefault(item_id, set())
-                for candidate in bundle.get("candidates", []):
-                    allowed.add(tuple(candidate[field] for field in identity_fields))
-        except (KeyError, OSError, TypeError, ValueError) as exc:
+                if item_id in allowed_citations or (
+                    "ui_item" in packet and packet["ui_item"]["item_id"] != item_id
+                ):
+                    errors.append(f"{item_id}: duplicate or mismatched packet item")
+                if ("corpus_snapshot_hash" in bundle
+                        and bundle["corpus_snapshot_hash"] != packets.get("corpus_snapshot_hash")):
+                    errors.append(f"{item_id}: evidence bundle corpus_snapshot_hash differs from packets")
+                candidates = {
+                    tuple(c[field] for field in identity_fields): c for c in bundle["candidates"]
+                }
+                allowed_citations[item_id] = candidates.keys()
+                authoritative_citations[item_id] = {
+                    key for key, c in candidates.items() if supports_translation(c, direction)
+                }
+                if (bundle["conflict_flags"].get("no_authoritative_hit") is True
+                        and not authoritative_citations[item_id]):
+                    semantic_allowed.add(item_id)
+        except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
             return _validation_result([f"Failed to read packets file {packets_path}: {exc}"])
 
     checked_citations = 0
@@ -208,16 +265,13 @@ def validate_reviews_against_index(
             errors.append("packets corpus_snapshot_hash does not match the index")
         for item in review["reviews"]:
             item_id = item["item_id"]
-            verified = []
-            if allowed_citations is not None and item_id not in allowed_citations:
+            bilingual_refs = set()
+            if packets is not None and item_id not in allowed_citations:
                 errors.append(f"{item_id}: item_id is missing from prepared packets")
             for ref in item["evidence_refs"]:
                 checked_citations += 1
-                identity = tuple(
-                    ref[field]
-                    for field in ("evidence_id", "doc_id", "doc_version", "excerpt_hash")
-                )
-                if allowed_citations is not None and identity not in allowed_citations.get(
+                identity = tuple(ref[field] for field in identity_fields)
+                if packets is not None and identity not in allowed_citations.get(
                     item_id, set()
                 ):
                     errors.append(
@@ -228,19 +282,20 @@ def validate_reviews_against_index(
                     errors.append(
                         f"{item_id}: citation {ref['evidence_id']} does not match index identity or support_type"
                     )
-                else:
-                    verified.append(citation)
-            if item["verdict"] == "建议修改" and not verified:
-                errors.append(f"{item_id}: 建议修改 requires at least one verified citation")
-            elif item["verdict"] == "建议修改" and all(
-                    citation["support_type"] == "concept_definition_only"
-                    or citation["language_scope"] == f"{source}_only"
-                    for citation in verified
+                elif (citation["support_type"] == "bilingual_equivalent"
+                      and citation["language_scope"] == "bilingual_en_zh"):
+                    bilingual_refs.add(identity)
+                elif item["verdict"] == "建议修改":
+                    errors.append(f"{item_id}: {source.upper()}-only or other monolingual/"
+                                  "definition-only citations cannot authorize 建议修改")
+            if item["verdict"] == "建议修改":
+                if item.get("review_basis") == "llm_semantic_judgment":
+                    if packets is not None and item_id not in semantic_allowed:
+                        errors.append(f"{item_id}: LLM judgment requires no_authoritative_hit")
+                elif packets is not None and not bilingual_refs.intersection(
+                    authoritative_citations.get(item_id, ())
                 ):
-                errors.append(
-                    f"{item_id}: 建议修改 requires a verified citation that is neither "
-                    f"{source.upper()}-only nor concept-definition-only"
-                )
+                    errors.append(f"{item_id}: 建议修改 requires an in_scope bilingual citation")
 
             if observed is not None:
                 linked = observed.get(item_id, [])
@@ -248,7 +303,10 @@ def validate_reviews_against_index(
                     reason = "ambiguous" if linked else "missing"
                     errors.append(f"{item_id}: {reason} item_id in page inventories")
                 else:
-                    for field in ("en_text", "zh_text"):
+                    fields = ["en_text", "zh_text", "menu_id", "page_id", "hierarchy_path"]
+                    if "domain_tag" in item:
+                        fields.append("domain_tag")
+                    for field in fields:
                         if item[field] != linked[0][field]:
                             errors.append(f"{item_id}: {field} differs from the observed text")
     return _validation_result(errors, len(review["reviews"]), checked_citations)
@@ -273,7 +331,8 @@ def check_cross_menu_consistency(review_path: Path) -> dict[str, Any]:
     by_source = defaultdict(list)
     for item in review["reviews"]:
         verdict = item["verdict"]
-        term = item[f"suggested_{target}"] if verdict == "建议修改" else item[f"{target}_text"]
+        term = (item[f"suggested_{target}"] if verdict in {"建议修改", "缺译", "来源冲突"}
+                else item[f"{target}_text"])
         if verdict in {"单语限制", "待核对"} or not normalize_text(term):
             continue
         source_text = normalize_text(item[f"{source}_text"])

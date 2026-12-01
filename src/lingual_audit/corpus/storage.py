@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
@@ -32,6 +33,7 @@ _TABLE_COLUMNS = {
         "normative_level",
         "content_kind",
         "canonical_group",
+        "source_tier",
     ),
     "glossary_entries": (
         "glossary_id",
@@ -100,10 +102,8 @@ def _create_schema(db: sqlite3.Connection) -> None:
     db.execute("CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     for table, columns in _TABLE_COLUMNS.items():
         declarations = [f"{columns[0]} TEXT PRIMARY KEY"]
-        declarations.extend(
-            f"{column} INTEGER" if column == "pairing_verified" else f"{column} TEXT"
-            for column in columns[1:]
-        )
+        types = {"source_tier": "TEXT DEFAULT 'l1_local'", "pairing_verified": "INTEGER"}
+        declarations.extend(f"{column} {types.get(column, 'TEXT')}" for column in columns[1:])
         db.execute(f"CREATE TABLE {table}({', '.join(declarations)})")
     db.execute(
         "CREATE VIRTUAL TABLE chunks_fts USING fts5("
@@ -116,7 +116,15 @@ def _create_schema(db: sqlite3.Connection) -> None:
     )
 
 
+def document_source_tier(document: dict[str, Any]) -> str:
+    if document.get("source_url") or document["rel_path"].startswith("web_cache/"):
+        return "l2_web"
+    return "l1_local"
+
+
 def _column_value(record: dict[str, Any], column: str) -> Any:
+    if column == "source_tier":
+        return document_source_tier(record)
     if column.endswith("_json"):
         value = record.get(column.removesuffix("_json"))
         return json.dumps(value, ensure_ascii=False, sort_keys=True) if value is not None else None
@@ -151,6 +159,9 @@ def build_sqlite_index(normalized_dir: Path, db_path: Path) -> dict[str, Any]:
                     db.execute(insert, tuple(_column_value(record, col) for col in columns))
                     counts[table] += 1
                     if table == "glossary_entries":
+                        zh = record.get("zh_normalized") or ""
+                        latin_tokens = re.findall(r"[a-z0-9]+", normalize_text(zh))
+                        zh_tokens = " ".join([cjk_search_tokens(zh), *latin_tokens]).strip()
                         db.execute(
                             "INSERT INTO glossary_fts VALUES (?, ?, ?, ?, ?, ?)",
                             (
@@ -158,7 +169,7 @@ def build_sqlite_index(normalized_dir: Path, db_path: Path) -> dict[str, Any]:
                                 record["doc_id"],
                                 record["en_normalized"],
                                 normalize_text(" ".join(record.get("en_aliases", []))),
-                                cjk_search_tokens(record.get("zh_normalized") or ""),
+                                zh_tokens,
                                 normalize_text(record.get("definition") or ""),
                             ),
                         )

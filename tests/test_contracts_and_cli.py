@@ -224,6 +224,7 @@ def test_run_init_audit_direction(tmp_path, options, direction, locale):
                  "--app-label", "Example", *options]) == 0
     state = load_run_state(tmp_path)
     assert (state["audit_direction"], state["target_locale"]) == (direction, locale)
+    assert compute_workspace_status(tmp_path)["audit_direction"] == direction
     assert direction in (tmp_path / "task_plan.md").read_text(encoding="utf-8")
     policy = json.loads((tmp_path / "corpus/authority_policy.json").read_text(encoding="utf-8"))
     assert policy["conflict_rules"]["forbid_zh_only_as_target_translation"] is True
@@ -239,6 +240,44 @@ def test_semantic_validation_catches_broken_references_and_split_leakage() -> No
     leaked_golden["cases"][1]["concept_family"] = leaked_golden["cases"][-1]["concept_family"]
     g_errors = validate_payload("golden_set", leaked_golden)
     assert any("leaks across dev and holdout" in e for e in g_errors)
+
+
+def test_repeated_cli_init_preserves_checkpoint_and_handoff(tmp_path: Path) -> None:
+    args = ["run", "init", "--workspace", str(tmp_path), "--run-id", "RUN-20261201-0008",
+            "--app-label", "Example"]
+    assert main(args) == 0
+    state = load_run_state(tmp_path)
+    state["phase"] = "reviewing"
+    save_run_state(tmp_path, state, "Review in progress.")
+    (tmp_path / "findings.md").write_text("Manually recorded observations.")
+
+    def workspace_files():
+        return {p: (p.stat().st_mtime_ns, p.read_bytes())
+                for p in tmp_path.rglob("*") if p.is_file()}
+
+    before = workspace_files()
+    assert main(args) == 0
+    assert load_run_state(tmp_path) == state
+    for key, value in (
+        ("--run-id", "RUN-20261201-0009"), ("--app-label", "Other"),
+        ("--depth", "quick"), ("--direction", "zh-to-en"), ("--target-region", "GLOBAL"),
+        ("--target-locale", "zh-HK"), ("--policy-version", "2"), ("--industry", "assembly"),
+        ("--menus", "settings"),
+    ):
+        assert main([*args, key, value]) != 0
+    assert workspace_files() == before
+
+
+def test_doctor_requires_html_parser_and_cli_contract_matches_implementation(monkeypatch):
+    from lingual_audit.contracts import load_cli_spec
+
+    monkeypatch.setattr(doctor, "_probe_module", lambda name: {"available": name != "bs4"})
+    monkeypatch.setattr(doctor, "_probe_playwright_chromium", lambda installed: {"chromium_ready": False})
+    assert not doctor.collect_doctor_report()["capabilities"]["offline_core_ready"]
+    commands = load_cli_spec()["commands"]
+    for name in ("corpus", "retrieve", "review", "export", "verify", "evaluate", "explore"):
+        assert commands[name]["status"] == "implemented"
+    assert commands["review"]["subcommands"] == ["prepare", "validate", "consistency"]
 
 
 def test_sanitize_rejects_secret_paths_without_reading_and_catches_leaks(tmp_path: Path) -> None:

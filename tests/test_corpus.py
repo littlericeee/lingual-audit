@@ -2,6 +2,7 @@ import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,13 +11,14 @@ from lingual_audit.contracts import EXIT_CODES, sha256_text, validate_payload
 from lingual_audit.corpus import (
     add_web_evidence,
     build_sqlite_index,
+    compute_corpus_snapshot_hash,
     ingest_corpus,
     resolve_web_normative_level,
 )
 from lingual_audit.corpus.normalize import cjk_bigrams, normalize_text
-from lingual_audit.retrieval import retrieve_for_page
+from lingual_audit.retrieval import retrieve_for_item, retrieve_for_page
 from lingual_audit.review import prepare_review_packets, validate_reviews_against_index
-from lingual_audit.state import atomic_write_json
+from lingual_audit.state import atomic_write_json, init_workspace, load_run_state, resume_workspace
 
 FIXTURES = Path(__file__).parent / "fixtures" / "corpus"
 
@@ -467,6 +469,130 @@ def test_manifest_hash_mismatch_preserves_output(tmp_path):
         ingest_corpus(manifest, normalized)
     assert previous.read_bytes() == b"previous"
     assert list(normalized.iterdir()) == [previous]
+
+
+def test_snapshot_tracks_parser_inputs_and_index_independently(tmp_path, monkeypatch):
+    from lingual_audit import corpus
+
+    init_workspace(tmp_path, "RUN-20261201-0010", "Example")
+    root = tmp_path / "corpus"
+    raw = root / "terms.csv"
+    raw.write_text("en_term,zh_term\nOrder,订单\n", encoding="utf-8")
+    doc = _document("DOC-TERMS", raw.name, domain_tags=["assembly", "parts"],
+                    xlsx_columns={"en_term": "en_term", "zh_term": "zh_term"})
+    manifest = _manifest(root, doc)
+    normalized = root / "normalized"
+    indexed = root / "index.sqlite"
+    snapshot = compute_corpus_snapshot_hash(manifest)
+    result = ingest_corpus(manifest, normalized)
+    assert snapshot == result["corpus_snapshot_hash"] == load_run_state(tmp_path)["corpus_snapshot_hash"]
+    build_sqlite_index(normalized, indexed)
+    assert resume_workspace(tmp_path)["safe_to_continue"]
+    doc["file_sha256"] = result["documents"][0]["file_sha256"]
+    doc["domain_tags"].reverse()
+    doc["xlsx_columns"] = dict(reversed(doc["xlsx_columns"].items()))
+    for field, value in (
+        ("doc_id", "DOC-NEW"), ("doc_version", "2"), ("region_scope", "HK"),
+        ("target_locale", "zh-HK"), ("language_scope", "zh_only"), ("domain_tags", ["parts"]),
+        ("normative_level", "industry_standard"), ("content_kind", "reference_guide"),
+        ("canonical_group", "group"), ("xlsx_columns", {"zh_term": "中文"}),
+    ):
+        assert compute_corpus_snapshot_hash(_manifest(root, {**doc, field: value})) != snapshot
+    _manifest(root, doc)
+    assert compute_corpus_snapshot_hash(manifest) == snapshot
+    with monkeypatch.context() as patch:
+        patch.setattr(corpus, "PARSER_VERSION", "changed")
+        assert compute_corpus_snapshot_hash(manifest) != snapshot
+    raw.write_text("en_term,zh_term\nOrder,定单\n", encoding="utf-8")
+    assert not resume_workspace(tmp_path)["safe_to_continue"]
+    raw.unlink()
+    assert compute_corpus_snapshot_hash(manifest) == snapshot
+    with closing(sqlite3.connect(indexed)) as db, db:
+        db.execute("UPDATE metadata SET value = 'stale' WHERE key = 'corpus_snapshot_hash'")
+    report = resume_workspace(tmp_path)
+    assert not report["safe_to_continue"] and "index" in report["drift_warnings"][0]
+
+
+@pytest.mark.parametrize("extension", ["csv", "xlsx", "html"])
+def test_chinese_only_tables_are_searchable_definition_chunks(tmp_path, extension):
+    from openpyxl import Workbook
+
+    path = tmp_path / f"terms.{extension}"
+    rows = [["中文术语", "字段编码", "释义"], ["工单", "WO", "生产作业单"]]
+    if extension == "csv":
+        path.write_text("\n".join(",".join(row) for row in rows), encoding="utf-8")
+    elif extension == "xlsx":
+        book = Workbook()
+        for row in rows:
+            book.active.append(row)
+        book.save(path)
+        book.close()
+    else:
+        table = "".join("<tr>" + "".join(f"<td>{v}</td>" for v in row) + "</tr>" for row in rows)
+        path.write_text(f"<table>{table}</table>", encoding="utf-8")
+    normalized = tmp_path / "norm"
+    doc = _document("DOC-TERMS", path.name, language_scope="zh_only")
+    result = ingest_corpus(_manifest(tmp_path, doc), normalized)
+    assert (result["document_chunks"], result["glossary_entries"]) == (1, 0)
+    chunk, = _records(normalized, "document_chunks.jsonl")
+    assert chunk["language"] == "zh" and all(part in chunk["text_verbatim"] for part in rows[1])
+    index = tmp_path / "index.sqlite"
+    build_sqlite_index(normalized, index)
+    item = {"item_id": "UI-000001", "hierarchy_path": "Example", "zh_text": "工单"}
+    bundle = retrieve_for_item(index, item, "assembly", direction="zh_to_en")
+    assert bundle["conflict_flags"]["no_authoritative_hit"]
+    candidate, = bundle["candidates"]
+    assert (candidate["applicability"], candidate["support_type"]) == (
+        "zh_definition_only", "concept_definition_only",
+    )
+
+
+def test_l1_precedes_higher_normative_level_web_evidence(tmp_path):
+    entries = [
+        ("DOC-LOCAL", "local.csv", "工单", {}),
+        ("DOC-URL", "cache.csv", "作业单", {"source_url": "https://example.org/terms"}),
+        ("DOC-CACHE", "web_cache/terms.csv", "任务单", {}),
+    ]
+    docs = []
+    for doc_id, name, term, attrs in entries:
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(f"en_term,zh_term\nWork Order,{term}\n", encoding="utf-8")
+        doc = _document(doc_id, name, **attrs)
+        if doc_id != "DOC-LOCAL":
+            doc["normative_level"] = "official_regulation"
+        docs.append(doc)
+    normalized = tmp_path / "norm"
+    ingest_corpus(_manifest(tmp_path, *docs), normalized)
+    db_path = tmp_path / "index.sqlite"
+    build_sqlite_index(normalized, db_path)
+    with closing(sqlite3.connect(db_path)) as db:
+        assert dict(db.execute("SELECT doc_id, source_tier FROM documents")) == {
+            "DOC-LOCAL": "l1_local", "DOC-URL": "l2_web", "DOC-CACHE": "l2_web",
+        }
+    item = {"item_id": "UI-000001", "hierarchy_path": "Example", "en_text": "Work Order"}
+    bundle = retrieve_for_item(db_path, item, "assembly")
+    assert validate_payload("evidence", bundle) == []
+    assert len(bundle["candidates"]) == 3
+    assert bundle["candidates"][0]["doc_id"] == "DOC-LOCAL"
+
+
+def test_pdf_chinese_only_table_keeps_row_locators():
+    from lingual_audit.corpus.parsers import ParsedDocument, _parse_pdf_page
+
+    doc = _document("DOC-TERMS", "terms.pdf", language_scope="zh_only", file_sha256="1" * 64)
+    result = ParsedDocument(doc, "1.1.0")
+    cells = [["中文术语", "字段编码", "释义"], ["工单", "WO", "生产单"], ["部件", "PT", "装配零件"]]
+    rows = [SimpleNamespace(bbox=[0, y, 80, y + 10]) for y in (0, 10, 20)]
+    table = SimpleNamespace(extract=lambda: cells, rows=rows, bbox=[0, 0, 80, 30])
+    page = SimpleNamespace(page_number=2, find_tables=lambda: [table],
+                           filter=lambda predicate: SimpleNamespace(extract_text_lines=lambda **kw: []))
+    _parse_pdf_page(page, "Page 2", result, [], None)
+    assert not result.entries
+    assert [r["text_verbatim"] for r in result.chunks] == ["\t".join(row) for row in cells[1:]]
+    for chunk, row in zip(result.chunks, rows[1:], strict=True):
+        assert chunk["language"] == "zh" and chunk["locator"]["bbox"] == row.bbox
+        assert validate_payload("document_chunk", chunk) == []
 
 
 def _write_pdf(path, content):

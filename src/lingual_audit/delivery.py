@@ -8,9 +8,9 @@ import re
 import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from shutil import copyfileobj
+from shutil import copy2, copyfileobj
 from typing import Any
 from zipfile import BadZipFile, ZipFile
 
@@ -37,15 +37,15 @@ _ILLEGAL_TITLE = re.compile(r"[:\\/?*\[\]\x00-\x1f]")
 _WRAP = Alignment(vertical="top", wrap_text=True)
 
 
-def _require_valid(kind: str, payload: Any) -> None:
-    errors = validate_payload(kind, payload)
+def _require_valid(kind: str, payload: Any, *, historical_delivery: bool = False) -> None:
+    errors = validate_payload(kind, payload, historical_delivery=historical_delivery)
     if errors:
         raise ContractValidationError([f"{kind}: {error}" for error in errors])
 
 
-def _load_payload(kind: str, path: Path) -> dict[str, Any]:
+def _load_payload(kind: str, path: Path, *, historical_delivery: bool = False) -> dict[str, Any]:
     payload = json.loads(path.read_text(encoding="utf-8"))
-    _require_valid(kind, payload)
+    _require_valid(kind, payload, historical_delivery=historical_delivery)
     return payload
 
 
@@ -165,6 +165,28 @@ def _staged_path(directory: Path, suffix: str) -> Iterator[Path]:
         path.unlink(missing_ok=True)
 
 
+def _publish_delivery(workbook: Path, manifest: Path, output: Path, manifest_output: Path) -> None:
+    with ExitStack() as cleanup:
+        backup = None
+        if output.exists():
+            with tempfile.NamedTemporaryFile(dir=output.parent, prefix=f".{output.name}.",
+                                             suffix=".bak", delete=False) as temp:
+                backup = Path(temp.name)
+            cleanup.callback(backup.unlink, missing_ok=True)
+            copy2(output, backup)
+        os.replace(workbook, output)
+        try:
+            os.replace(manifest, manifest_output)
+        except BaseException:
+            if backup is None:
+                output.unlink()
+            else:
+                # Keep the recovery copy if the filesystem also refuses the rollback.
+                cleanup.pop_all()
+                os.replace(backup, output)
+            raise
+
+
 def export_workbook(
     menu_map_path: Path,
     review_path: Path,
@@ -254,18 +276,14 @@ def export_workbook(
             "sheets": sheets,
             "row_mappings": mappings,
             "include_summary_sheets": include_summary_sheets,
-            "readback_verified": False,
+            # Publish these exact manifest bytes only after verifying the staged pair.
+            "readback_verified": True,
         }
         atomic_write_json(manifest_path, manifest)
         report = verify_delivery(workbook_path, manifest_path, review_path)
-        manifest["readback_verified"] = report["verified"]
-        if not manifest["readback_verified"]:
+        if not report["verified"]:
             raise ValueError("Workbook read-back failed: " + "; ".join(report["errors"]))
-        _require_valid("delivery", manifest)
-
-        atomic_write_json(manifest_path, manifest)
-        os.replace(workbook_path, output_xlsx)
-        os.replace(manifest_path, manifest_output)
+        _publish_delivery(workbook_path, manifest_path, output_xlsx, manifest_output)
 
     return manifest
 
@@ -394,7 +412,7 @@ def verify_delivery(
     checked_sheets = checked_rows = 0
     try:
         manifest = _load_payload("delivery", manifest_path)
-        review = _load_payload("review", review_path)
+        review = _load_payload("review", review_path, historical_delivery=True)
         if sha256_file(workbook_path) != manifest["workbook_sha256"]:
             errors.append("Workbook SHA-256 mismatch (workbook_sha256)")
         workbook = load_workbook(workbook_path, data_only=False, keep_links=True)

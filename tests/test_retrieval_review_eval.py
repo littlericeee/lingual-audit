@@ -411,9 +411,14 @@ def test_reverse_packet_direction_and_cross_menu_english(finance_db, tmp_path):
                          evidence_refs=[citation(bundle)])
     review = write_review(tmp_path, edited, audit_direction="zh_to_en")
     packets = write_packets(tmp_path, bundle)
-    assert validate_reviews_against_index(review, finance_db, packets_path=packets)["valid"]
     payload = json.loads(packets.read_text(encoding="utf-8"))
-    atomic_write_json(packets, {**payload, "audit_direction": "en_to_zh"})
+    report = validate_reviews_against_index(review, finance_db, packets_path=packets)
+    assert not report["valid"] and any("audit_direction" in e for e in report["errors"])
+    payload["audit_direction"] = "zh_to_en"
+    atomic_write_json(packets, payload)
+    assert validate_reviews_against_index(review, finance_db, packets_path=packets)["valid"]
+    del payload["items"][0]["evidence_bundle"]["audit_direction"]
+    atomic_write_json(packets, payload)
     report = validate_reviews_against_index(review, finance_db, packets_path=packets)
     assert not report["valid"] and any("audit_direction" in e for e in report["errors"])
     review = write_review(
@@ -869,6 +874,124 @@ def test_empty_packet_bundle_allows_uncertain_review_without_citations(
     )
 
     assert result["valid"] is True
+
+
+def test_l3_requires_label_and_absence_of_authoritative_evidence(finance_db, tmp_path):
+    bundle = evidence(finance_db, "Unindexed")
+    item = review_item("Unindexed", "旧译", verdict="建议修改", suggested_zh="新译",
+                       review_basis="llm_semantic_judgment")
+    packets = write_packets(tmp_path, bundle)
+
+    def validate():
+        return validate_reviews_against_index(write_review(tmp_path, item), finance_db,
+                                              packets_path=packets)
+
+    assert not validate()["valid"]
+    item["business_rationale"] = "[LLM 语义判断] 根据字段的界面语境建议修改。"
+    assert validate()["valid"]
+    assert validate_reviews_against_index(write_review(tmp_path, item), finance_db)["valid"]
+    bundle["conflict_flags"]["no_authoritative_hit"] = False
+    write_packets(tmp_path, bundle)
+    assert not validate()["valid"]
+    indexed = evidence(finance_db, "Counterparty")
+    indexed["conflict_flags"]["no_authoritative_hit"] = True
+    write_packets(tmp_path, indexed)
+    assert not validate()["valid"]
+    mono = evidence(finance_db, "Synthetic Credit Overlay", "risk_management")
+    write_packets(tmp_path, mono)
+    item["evidence_refs"] = [citation(mono)]
+    assert not validate()["valid"]
+    item["evidence_refs"][0]["excerpt_hash"] = "1" * 64
+    assert not validate()["valid"]
+
+
+@pytest.mark.parametrize("scope", ["regional_variant", "cross_domain_reference"])
+def test_external_review_requires_in_scope_reference_and_matching_policy(finance_db, tmp_path, scope):
+    bundle = evidence(finance_db, "Counterparty")
+    item = review_item("Counterparty", "旧译", verdict="建议修改", suggested_zh="交易对手方",
+                       review_basis="external_evidence", evidence_refs=[citation(bundle)])
+    review_path = write_review(tmp_path, item)
+    packets = write_packets(tmp_path, bundle)
+    other_policy = json.loads(packets.read_text())
+    other_policy["policy_version"] = "different"
+    atomic_write_json(packets, other_policy)
+    report = validate_reviews_against_index(review_path, finance_db, packets_path=packets)
+    assert any("policy_version" in error for error in report["errors"])
+    bundle["candidates"][0]["applicability"] = scope
+    write_packets(tmp_path, bundle)
+    report = validate_reviews_against_index(review_path, finance_db, packets_path=packets)
+    assert any("in_scope" in error for error in report["errors"])
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("page_id", "PG-999999"), ("menu_id", "MN-9999"), ("domain_tag", "other"),
+    ("hierarchy_path", "Different menu > Labels"),
+])
+def test_reviews_must_match_observed_location(finance_db, records, tmp_path, field, value):
+    item = review_item("Counterparty", "反对党", **{field: value})
+    result = validate_reviews_against_index(write_review(tmp_path, item), finance_db, records)
+    assert any(field in error for error in result["errors"])
+
+
+@pytest.mark.parametrize("problem", ["orphan", "missing", "wrong_menu"])
+def test_prepare_rejects_page_set_drift(finance_db, records, tmp_path, problem):
+    menus = json.loads((FIXTURES / "records/menu-map.json").read_text())
+    menus["menus"] = [m for m in menus["menus"] if m.get("page_id")]
+    for index, menu in enumerate(menus["menus"], 1):
+        menu.update(menu_id=f"MN-{index:04}", parent_menu_id=None)
+    if problem == "orphan":
+        menus["menus"].pop()
+    elif problem == "missing":
+        menus["menus"][0]["page_record_path"] = "pages/missing.json"
+    else:
+        menus["menus"][0]["menu_id"] = "MN-9999"
+    atomic_write_json(records / "menu-map.json", menus)
+    output = tmp_path / "packets.json"
+    with pytest.raises(ValueError, match="Orphan|missing|identity"):
+        prepare_review_packets(finance_db, records, output)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("verdict", ["缺译", "来源冲突"])
+def test_consistency_compares_proposed_translations_across_menus(tmp_path, verdict):
+    path = write_review(tmp_path, *(
+        review_item("Order", "", number=i, verdict=verdict, suggested_zh=term)
+        for i, term in enumerate(("订单", "定单"), 1)
+    ))
+    assert check_cross_menu_consistency(path)["findings"][0]["distinct_zh_terms"] == ["订单", "定单"]
+
+
+def test_partial_reverse_label_and_mixed_latin_recall_cannot_authorize_change(empty_db):
+    with closing(sqlite3.connect(empty_db)) as db, db:
+        add_document(db, "DOC-TERMS", "assembly")
+        add_term(db, "GLS-ORDER-NUMBER", "DOC-TERMS", "assembly", "Order Number", "订单号")
+        add_term(db, "GLS-ORDER-DATE", "DOC-TERMS", "assembly", "Order Date", "订单日期")
+        add_term(db, "GLS-API", "DOC-TERMS", "assembly", "API Token", "访问凭证")
+        add_term(db, "GLS-FULLWIDTH", "DOC-TERMS", "assembly", "Report A", "Ａ 报表")
+    for label, expected_ids in [
+        ("订单", {"GLS-ORDER-NUMBER", "GLS-ORDER-DATE"}), ("API 密钥", {"GLS-API"}),
+    ]:
+        item = ui("Legacy", label)
+        bundle = retrieve_for_item(empty_db, item, "assembly", direction="zh_to_en")
+        assert validate_payload("evidence", bundle) == []
+        assert {c["evidence_id"] for c in bundle["candidates"]} == expected_ids
+        assert bundle["conflict_flags"]["no_authoritative_hit"]
+        assert not bundle["conflict_flags"]["same_scope_conflict"]
+        assert predict_from_bundle(item, bundle)["verdict"] == "待核对"
+    exact = retrieve_for_item(empty_db, ui("Legacy", "a 报表"), "assembly", direction="zh_to_en")
+    assert "exact_glossary" in exact["candidates"][0]["channels"]
+    assert not exact["conflict_flags"]["no_authoritative_hit"]
+
+
+def test_reverse_glossary_fts_uses_context_for_same_chinese_term(empty_db):
+    with closing(sqlite3.connect(empty_db)) as db, db:
+        add_document(db, "DOC-PARTS", "assembly")
+        for key, en, definition in (("GLS-A", "Assembly line", "工序"), ("GLS-B", "Wire", "接线")):
+            add_term(db, key, "DOC-PARTS", "assembly", en, "线", definition=definition)
+    for label, expected in (("工序", "Assembly line"), ("接线", "Wire")):
+        bundle = retrieve_for_item(empty_db, ui(None, "线", sibling_labels=[label]), "assembly",
+                                   direction="zh_to_en")
+        assert bundle["candidates"][0]["candidate_en"] == expected
 
 
 @pytest.mark.parametrize(

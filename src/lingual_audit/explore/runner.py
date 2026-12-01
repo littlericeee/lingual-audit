@@ -33,6 +33,25 @@ _NO_ITEMS_BLOCKER = (
     "No translatable UI items observed with built-in selectors; use host browser capture "
     "or add semantic attributes."
 )
+_UNSAFE_FORM_CONTROL = """el => {
+    const selector = 'button, input, label, select, textarea, [contenteditable=true]';
+    return [el.closest(selector), ...el.querySelectorAll(selector)].some(node => {
+        const control = node?.tagName === 'LABEL' ? node.control : node;
+        if (!control) return false;
+        if (control.tagName === 'BUTTON') {
+            return control.matches('[type=submit i], [type=reset i]') ||
+                (!!control.form && control.type === 'submit');
+        }
+        return control.matches('input:not([type=button i]), select, textarea, [contenteditable=true]');
+    });
+}"""
+
+
+def _read_only_request(route: Any) -> None:
+    if route.request.method.upper() in {"GET", "HEAD", "OPTIONS"}:
+        route.continue_()
+    else:
+        route.abort()
 
 
 def _normalized_text(value: str | None) -> str:
@@ -104,6 +123,8 @@ def _switch_language(page: Any, language: str) -> None:
     toggle = page.locator("#lang-toggle, [data-language-toggle], [aria-label*='language' i]").first
     if toggle.count() == 0:
         raise ValueError(f"Could not find a rendered language control for {language}")
+    if toggle.evaluate(_UNSAFE_FORM_CONTROL):
+        raise ValueError("Language toggle is an unsafe form control")
     toggle.click()
     page.wait_for_function(
         "expected => document.documentElement.lang.toLowerCase().startsWith(expected)",
@@ -134,9 +155,32 @@ def _control_type(row: dict[str, Any]) -> tuple[str, str]:
     return ("tooltip_or_hint", "other")
 
 
-def _domain_for_key(key: str) -> str:
-    prefix = key.split(".", 1)[0].lower()
-    return prefix if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", prefix) else "general_ui"
+def _domain_for_key(key: str, domain: str | None = None, industry: str | None = None) -> str:
+    prefix = key.lower().removeprefix("nav.").split(".", 1)[0]
+    for value in (domain, prefix, industry):
+        if value and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", value):
+            return value
+    return "general_ui"
+
+
+def _open_menu(page: Any, menu: dict[str, Any], policy: ExplorationPolicy) -> bool:
+    if menu.get("root"):
+        return True
+    if menu.get("id"):
+        control = _by_id(page, str(menu["id"]))
+    elif menu.get("key"):
+        control = page.locator(f"[data-menu][data-i18n={json.dumps(menu['key'])}]")
+    else:
+        control = page.locator(f"[data-menu={json.dumps(menu['menu'])}]")
+    if control.count() != 1 or control.evaluate(_UNSAFE_FORM_CONTROL):
+        return False
+    label = " ".join(filter(None, (control.inner_text(), control.get_attribute("aria-label"),
+                                   control.get_attribute("title"))))
+    if not label.strip() or not policy.allows_action(control_type="menu_item", label=label):
+        return False
+    control.click()
+    _wait_for_stability(page)
+    return True
 
 
 def _make_item(
@@ -281,6 +325,13 @@ def explore_target(
     probe_messages: dict[str, dict[str, str]] = {"en": {}, "zh": {}}
     page_records: list[dict[str, Any]] = []
     menus: list[dict[str, Any]] = []
+    menu_map = {
+        "contract_version": CONTRACT_VERSION,
+        "artifact_kind": "menu_map",
+        "observed_at": utc_now_iso(),
+        "menus": menus,
+    }
+    first_menu = None
     blocked_note: str | None = None
     outcome_status = "done"
     browser = None
@@ -288,28 +339,43 @@ def explore_target(
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=headless)
         context = browser.new_context(service_workers="block")
+        if hasattr(context, "route"):
+            context.route("**/*", _read_only_request)
         page = context.new_page()
         page.goto(url, wait_until="domcontentloaded")
         _wait_for_stability(page)
 
         menu_controls = page.locator("[data-menu]").evaluate_all(
-            "elements => elements.map(el => ({id: el.id, key: el.getAttribute('data-i18n')}))"
+            """elements => elements.map(el => ({
+                id: el.id, menu: el.getAttribute('data-menu'), key: el.getAttribute('data-i18n'),
+                domain: el.getAttribute('data-domain'), label: (el.innerText || '').trim()
+            }))"""
         )
-        if not menu_controls:
-            menu_controls = [{"id": None, "key": "page.root"}]
+        declared = run_state["scope"]["declared_menus"]
+        excluded_keys = set()
+        if declared != ["ALL_VISIBLE_MENUS"]:
+            all_keys = {menu["key"] for menu in menu_controls if menu.get("key")}
+            menu_controls = [
+                menu for menu in menu_controls
+                if any(menu.get(field) in declared for field in ("menu", "id", "key", "label"))
+            ]
+            if not menu_controls:
+                raise ValueError("No data-menu control matches the declared_menus scope")
+            excluded_keys = all_keys.difference(menu.get("key") for menu in menu_controls)
+        elif not menu_controls:
+            menu_controls = [{"root": True, "key": "page.root"}]
         if depth == "quick":
             menu_controls = menu_controls[:1]
 
         item_index = 1
         for menu_index, menu_control in enumerate(menu_controls, start=1):
-            if menu_control.get("id"):
+            if not menu_control.get("root"):
                 _switch_language(page, "en")
-                control = _by_id(page, str(menu_control["id"]))
-                label = _normalized_text(control.inner_text())
-                if not policy.allows_action(control_type="menu_item", label=label):
+                if not _open_menu(page, menu_control, policy):
                     continue
-                control.click()
-                _wait_for_stability(page)
+            if first_menu is None:
+                first_menu = menu_control
+            _switch_language(page, "en")
             en_snapshot = _visible_snapshot(page)
             _switch_language(page, "zh")
             zh_snapshot = _visible_snapshot(page)
@@ -321,8 +387,9 @@ def explore_target(
             menu_key = str(menu_control.get("key") or "page.root")
             en_name = _normalized_text(en_snapshot.get(menu_key, {}).get("text")) or menu_key
             zh_name = _normalized_text(zh_snapshot.get(menu_key, {}).get("text"))
-            domain = _domain_for_key(menu_key)
-            keys = sorted(set(en_snapshot) | set(zh_snapshot))
+            domain = _domain_for_key(menu_key, menu_control.get("domain"),
+                                     run_state["scope"].get("industry_label"))
+            keys = sorted((set(en_snapshot) | set(zh_snapshot)) - excluded_keys)
             items: list[dict[str, Any]] = []
             for key in keys:
                 en_row, zh_row = en_snapshot.get(key), zh_snapshot.get(key)
@@ -353,7 +420,7 @@ def explore_target(
                 "menu_hierarchy_en": [en_name],
                 "domain_tag": domain,
                 "observed_at": utc_now_iso(),
-                "coverage_status": "fully_inspected" if items else "blocked",
+                "coverage_status": "partially_inspected" if items else "blocked",
                 "states": [
                     {
                         "state_id": state_id,
@@ -379,17 +446,26 @@ def explore_target(
                     "page_id": page_id,
                     "page_record_path": f"pages/{page_id}.json",
                     "domain_tag": domain,
-                    "coverage_status": "fully_inspected" if items else "blocked",
+                    "coverage_status": page_record["coverage_status"],
                     "blocker_reason": None if items else _NO_ITEMS_BLOCKER,
                 }
             )
+            _validate("page_inventory", page_record)
+            _validate("menu_map", menu_map)
+            atomic_write_json(ws / "records" / "pages" / f"{page_id}.json", page_record)
+            atomic_write_json(ws / "records" / "menu-map.json", menu_map)
 
+        if not page_records:
+            raise ValueError("No safe menu control in the declared exploration scope")
         should_probe, blocked_note = policy.synthetic_probe_decision(
             network_isolation_available=network_isolation_available
         )
+        if depth == "thorough" and not run_state["scope"].get("allow_synthetic_input", True):
+            should_probe = False
+            blocked_note = "Skipped thorough probes because allow_synthetic_input is false."
         if blocked_note:
             outcome_status = "skipped"
-        if should_probe and page_records:
+        if should_probe and first_menu is not None:
             probe_context = browser.new_context(service_workers="block")
 
             def block_websocket(ws_route: Any) -> None:
@@ -410,13 +486,13 @@ def explore_target(
             else:
                 probe_context.route_web_socket("**/*", block_websocket)
                 try:
+                    probe_context.route("**/*", _read_only_request)
                     probe_page = probe_context.new_page()
                     probe_page.goto(url, wait_until="domcontentloaded")
                     _wait_for_stability(probe_page)
+                    if not _open_menu(probe_page, first_menu, policy):
+                        raise RuntimeError("Cannot safely reopen the declared menu for probing.")
                     probe_context.route("**/*", abort_request)
-                    first_menu = menu_controls[0]
-                    if first_menu.get("id"):
-                        _by_id(probe_page, str(first_menu["id"])).click()
                     probe_results, probe_messages = _probe_inputs(probe_page, policy)
                 except RuntimeError as exc:
                     blocked_note = str(exc)
@@ -439,6 +515,8 @@ def explore_target(
                     )
                 )
                 item_index += 1
+            _validate("page_inventory", first_record)
+            atomic_write_json(ws / "records" / "pages" / f"{first_record['page_id']}.json", first_record)
         if not context.pages or not context.pages[0].is_closed():
             context.close()
         browser.close()
@@ -448,19 +526,6 @@ def explore_target(
         outcome_status = "blocked"
 
     observed_at = utc_now_iso()
-    menu_map = {
-        "contract_version": CONTRACT_VERSION,
-        "artifact_kind": "menu_map",
-        "observed_at": observed_at,
-        "menus": menus,
-    }
-    _validate("menu_map", menu_map)
-    for record in page_records:
-        _validate("page_inventory", record)
-    atomic_write_json(ws / "records" / "menu-map.json", menu_map)
-    for record in page_records:
-        atomic_write_json(ws / "records" / "pages" / f"{record['page_id']}.json", record)
-
     run_state["task_units"] = []
     for record in page_records:
         for language in ("en", "zh"):

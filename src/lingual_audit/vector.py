@@ -10,6 +10,7 @@ import sqlite3
 import unicodedata
 from collections import defaultdict
 from collections.abc import Callable, Sequence
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -118,51 +119,60 @@ class SentenceTransformerEmbedder:
 
 def populate_embeddings(db_path: Path, embedder: Embedder) -> dict[str, Any]:
     """Replace dense embedding tables atomically and record their model metadata."""
-    with sqlite3.connect(db_path) as db:
-        glossary_rows = db.execute(
-            """SELECT glossary_id, en_term, zh_term, definition, field_code, excerpt
-               FROM glossary_entries ORDER BY glossary_id"""
-        ).fetchall()
-        chunk_rows = db.execute(
-            "SELECT chunk_id, text_verbatim FROM document_chunks ORDER BY chunk_id"
-        ).fetchall()
-        glossary_texts = [
-            " ".join(str(value) for value in row[1:] if value) for row in glossary_rows
-        ]
-        chunk_texts = [str(row[1] or "") for row in chunk_rows]
-        glossary_vectors = embedder.embed_texts(glossary_texts)
-        chunk_vectors = embedder.embed_texts(chunk_texts)
-        if any(len(vector) != embedder.dimension for vector in glossary_vectors + chunk_vectors):
-            raise ValueError("Embedder returned a vector with an unexpected dimension")
+    with closing(sqlite3.connect(db_path, isolation_level=None)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            glossary_rows = db.execute(
+                """SELECT glossary_id, en_term, zh_term, definition, field_code, excerpt
+                   FROM glossary_entries ORDER BY glossary_id"""
+            ).fetchall()
+            chunk_rows = db.execute(
+                "SELECT chunk_id, text_verbatim FROM document_chunks ORDER BY chunk_id"
+            ).fetchall()
+            glossary_texts = [
+                " ".join(str(value) for value in row[1:] if value) for row in glossary_rows
+            ]
+            chunk_texts = [str(row[1] or "") for row in chunk_rows]
+            glossary_vectors = embedder.embed_texts(glossary_texts)
+            chunk_vectors = embedder.embed_texts(chunk_texts)
+            if len(glossary_vectors) != len(glossary_rows) or len(chunk_vectors) != len(chunk_rows):
+                raise ValueError("Embedder returned an unexpected number of vectors")
+            if any(len(vector) != embedder.dimension for vector in glossary_vectors + chunk_vectors):
+                raise ValueError("Embedder returned a vector with an unexpected dimension")
 
-        db.execute("DROP TABLE IF EXISTS glossary_embeddings")
-        db.execute("DROP TABLE IF EXISTS chunk_embeddings")
-        db.execute(
-            "CREATE TABLE glossary_embeddings("
-            "glossary_id TEXT PRIMARY KEY, embedding_json TEXT NOT NULL, model_name TEXT NOT NULL)"
-        )
-        db.execute(
-            "CREATE TABLE chunk_embeddings("
-            "chunk_id TEXT PRIMARY KEY, embedding_json TEXT NOT NULL, model_name TEXT NOT NULL)"
-        )
-        db.executemany(
-            "INSERT INTO glossary_embeddings VALUES (?, ?, ?)",
-            (
-                (row[0], json.dumps(vector), embedder.model_name)
-                for row, vector in zip(glossary_rows, glossary_vectors, strict=True)
-            ),
-        )
-        db.executemany(
-            "INSERT INTO chunk_embeddings VALUES (?, ?, ?)",
-            (
-                (row[0], json.dumps(vector), embedder.model_name)
-                for row, vector in zip(chunk_rows, chunk_vectors, strict=True)
-            ),
-        )
-        db.executemany(
-            "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)",
-            (("embedding_model", embedder.model_name), ("embedding_dim", str(embedder.dimension))),
-        )
+            db.execute("DROP TABLE IF EXISTS glossary_embeddings")
+            db.execute("DROP TABLE IF EXISTS chunk_embeddings")
+            db.execute(
+                "CREATE TABLE glossary_embeddings("
+                "glossary_id TEXT PRIMARY KEY, embedding_json TEXT NOT NULL, model_name TEXT NOT NULL)"
+            )
+            db.execute(
+                "CREATE TABLE chunk_embeddings("
+                "chunk_id TEXT PRIMARY KEY, embedding_json TEXT NOT NULL, model_name TEXT NOT NULL)"
+            )
+            db.executemany(
+                "INSERT INTO glossary_embeddings VALUES (?, ?, ?)",
+                (
+                    (row[0], json.dumps(vector), embedder.model_name)
+                    for row, vector in zip(glossary_rows, glossary_vectors, strict=True)
+                ),
+            )
+            db.executemany(
+                "INSERT INTO chunk_embeddings VALUES (?, ?, ?)",
+                (
+                    (row[0], json.dumps(vector), embedder.model_name)
+                    for row, vector in zip(chunk_rows, chunk_vectors, strict=True)
+                ),
+            )
+            db.executemany(
+                "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)",
+                (("embedding_model", embedder.model_name), ("embedding_dim", str(embedder.dimension))),
+            )
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
     return {
         "model_name": embedder.model_name,
         "dimension": embedder.dimension,
