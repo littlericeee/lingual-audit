@@ -25,7 +25,7 @@ from lingual_audit.contracts import (
     sha256_text,
     validate_payload,
 )
-from lingual_audit.delivery import export_workbook, verify_delivery
+from lingual_audit.delivery import _save_workbook, export_workbook, verify_delivery
 
 _EXPECTED_FILLS = {
     "保留": "E8F5E9",
@@ -200,7 +200,7 @@ def test_reverse_delivery_rejects_tampering(paths, tamper):
             sheet["D1"] = "AI 建议中文"
         else:
             sheet["D3"] = "Altered Term"
-        book.save(book_path)
+        _save_workbook(book, book_path)
         book.close()
         manifest["workbook_sha256"] = sha256_file(book_path)
     _write_json(manifest_path, manifest)
@@ -227,7 +227,7 @@ def test_null_suggestion_is_readable_only_for_historical_delivery(paths):
     cells = book[mapping["sheet_name"]][mapping["row_number"]]
     cells[3].value = CellRichText([""])
     mapping["row_hash"] = sha256_text(json.dumps([str(c.value or "") for c in cells], ensure_ascii=False))
-    book.save(book_path)
+    _save_workbook(book, book_path)
     book.close()
     manifest.update(contract_version="1.0.0", workbook_sha256=sha256_file(book_path))
     review["contract_version"] = "1.0.0"
@@ -373,7 +373,7 @@ def test_detects_workbook_tampering(
             type="externalLinkPath", Target="file:///demo.xlsx", TargetMode="External"
         )
         workbook._external_links.append(link)
-    workbook.save(workbook_path)
+    _save_workbook(workbook, workbook_path)
     workbook.close()
 
     report = verify_delivery(workbook_path, manifest_path, review_path)
