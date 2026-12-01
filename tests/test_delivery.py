@@ -16,6 +16,7 @@ from openpyxl.workbook.external_link.external import ExternalBook, ExternalLink
 from lingual_audit.contracts import (
     CONTRACT_VERSION,
     EXCEL_COLUMNS,
+    EXCEL_COLUMNS_ZH_TO_EN,
     VERDICT_STYLES,
     ContractValidationError,
     sha256_file,
@@ -111,8 +112,15 @@ def paths(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
     return menu_path, review_path, workbook_path, manifest_path
 
 
-def test_exports_six_columns_and_all_verdicts(paths: tuple[Path, Path, Path, Path]) -> None:
+@pytest.mark.parametrize("keep_suggestion", [None, ""])
+def test_exports_six_columns_and_all_verdicts(
+    paths: tuple[Path, Path, Path, Path], keep_suggestion: str | None
+) -> None:
     _, review_path, workbook_path, manifest_path = paths
+    review = _read_json(review_path)
+    keep = next(row for row in review["reviews"] if row["verdict"] == "保留")
+    keep["suggested_zh"] = keep_suggestion
+    _write_json(review_path, review)
     manifest = export_workbook(*paths)
     assert manifest == _read_json(manifest_path)
     assert validate_payload("delivery", manifest) == []
@@ -135,6 +143,7 @@ def test_exports_six_columns_and_all_verdicts(paths: tuple[Path, Path, Path, Pat
         row = workbook[mapping["sheet_name"]][mapping["row_number"]]
         verdict_cell = row[4]
         assert verdict_cell.value == mapping["verdict"]
+        assert row[3].value == ("" if verdict_cell.value == "保留" else "建议用语")
         assert verdict_cell.fill.patternType == "solid"
         assert verdict_cell.fill.start_color.rgb[-6:] == _EXPECTED_FILLS[verdict_cell.value]
         assert verdict_cell.font.bold
@@ -144,13 +153,65 @@ def test_exports_six_columns_and_all_verdicts(paths: tuple[Path, Path, Path, Pat
         assert mapping["row_hash"] == sha256_text(
             json.dumps([cell.value for cell in row], ensure_ascii=False)
         )
-    assert workbook["示例功能"]["D2"].value == ""
     assert workbook["示例功能"]["C4"].value == ""
     workbook.close()
 
     assert verify_delivery(workbook_path, manifest_path, review_path) == {
         "verified": True, "error_count": 0, "errors": [], "checked_sheets": 3, "checked_rows": 6
     }
+
+
+def _english_review(review_path: Path) -> dict[str, Any]:
+    review = _read_json(review_path)
+    review["audit_direction"] = "zh_to_en"
+    for row in review["reviews"]:
+        del row["suggested_zh"]
+        row["suggested_en"] = None if row["verdict"] == "保留" else "Suggested Term"
+    finding = review["consistency_findings"][0]
+    del finding["distinct_zh_terms"]
+    finding["distinct_en_terms"] = ["Original", "Suggested Term"]
+    return review
+
+
+@pytest.mark.parametrize("tamper", ["direction", "columns", "header", "suggestion", "consistency"])
+def test_reverse_delivery_rejects_tampering(paths, tamper):
+    _, review_path, book_path, manifest_path = paths
+    review = _english_review(review_path)
+    _write_json(review_path, review)
+    manifest = export_workbook(*paths, include_summary_sheets=True)
+    assert manifest["columns"] == list(EXCEL_COLUMNS_ZH_TO_EN)
+    assert (manifest["audit_direction"], manifest["readback_verified"]) == ("zh_to_en", True)
+
+    if tamper == "direction":
+        manifest.update(audit_direction="en_to_zh", columns=list(EXCEL_COLUMNS))
+    elif tamper == "columns":
+        manifest["columns"] = list(EXCEL_COLUMNS)
+    else:
+        book = load_workbook(book_path)
+        sheet = book["示例功能"]
+        assert (sheet["B2"].value, sheet["C2"].value) == ("示例字段", _FORMULA_LIKE_TEXT[0])
+        assert book["_Consistency"]["C1"].value == "英文术语"
+        assert json.loads(book["_Consistency"]["C2"].value) == ["Original", "Suggested Term"]
+        if tamper == "consistency":
+            book["_Consistency"]["C2"] = '["Different", "Terms"]'
+        elif tamper == "header":
+            sheet["D1"] = "AI 建议中文"
+        else:
+            sheet["D3"] = "Altered Term"
+        book.save(book_path)
+        book.close()
+        manifest["workbook_sha256"] = sha256_file(book_path)
+    _write_json(manifest_path, manifest)
+    report = verify_delivery(book_path, manifest_path, review_path)
+    assert not report["verified"] and report["errors"]
+
+
+def test_verify_legacy_delivery_without_declared_direction(paths):
+    _, review_path, book_path, manifest_path = paths
+    manifest = export_workbook(*paths, include_summary_sheets=True)
+    del manifest["audit_direction"]
+    _write_json(manifest_path, manifest)
+    assert verify_delivery(book_path, manifest_path, review_path)["verified"]
 
 
 def test_formula_like_ui_strings_remain_verbatim(paths: tuple[Path, Path, Path, Path]) -> None:
@@ -277,6 +338,24 @@ def test_rejects_unmapped_review_before_creating_outputs(
     review["reviews"][0]["menu_id"] = "MN-9999"
     _write_json(review_path, review)
     with pytest.raises(ContractValidationError, match="references unknown menu MN-9999"):
+        export_workbook(*paths)
+    assert not workbook_path.exists()
+    assert not manifest_path.exists()
+
+
+@pytest.mark.parametrize("verdict", ["建议修改", "缺译", "来源冲突", "单语限制", "待核对"])
+@pytest.mark.parametrize("empty", [None, "", "   "])
+@pytest.mark.parametrize("field", ["suggested_zh", "suggested_en"])
+def test_rejects_empty_target_suggestion_before_export(
+    paths: tuple[Path, Path, Path, Path], verdict: str, empty: str | None, field: str
+) -> None:
+    _, review_path, workbook_path, manifest_path = paths
+    review = _english_review(review_path) if field == "suggested_en" else _read_json(review_path)
+    row = next(row for row in review["reviews"] if row["verdict"] == verdict)
+    row[field] = empty
+    _write_json(review_path, review)
+
+    with pytest.raises(ContractValidationError, match=field):
         export_workbook(*paths)
     assert not workbook_path.exists()
     assert not manifest_path.exists()

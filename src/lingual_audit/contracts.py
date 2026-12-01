@@ -11,6 +11,18 @@ import jsonschema
 from jsonschema import Draft202012Validator
 
 CONTRACT_VERSION = "1.0.0"
+AUDIT_DIRECTIONS = ("en_to_zh", "zh_to_en")
+
+
+def normalize_audit_direction(value: str | None) -> str:
+    """Return the persisted spelling for a CLI or contract direction."""
+    if value is None:
+        return "en_to_zh"
+    for direction in AUDIT_DIRECTIONS:
+        if value in (direction, direction.replace("_", "-")):
+            return direction
+    raise ValueError(f"Unsupported audit direction: {value!r}")
+
 
 EXIT_CODES: dict[str, int] = {
     "success": 0,
@@ -30,6 +42,11 @@ EXCEL_COLUMNS: tuple[str, ...] = (
     "比对结论",
     "修改理由与业务依据",
 )
+
+EXCEL_COLUMNS_ZH_TO_EN = (
+    "页面层级", "系统中文", "系统英文", "AI 建议英文", "比对结论", "修改理由与业务依据",
+)
+EXCEL_COLUMNS_BY_DIRECTION = {"en_to_zh": EXCEL_COLUMNS, "zh_to_en": EXCEL_COLUMNS_ZH_TO_EN}
 
 VERDICT_STYLES: dict[str, dict[str, str]] = {
     "保留": {"fill_hex": "E8F5E9", "font_hex": "1B5E20"},
@@ -209,6 +226,12 @@ def _check_semantic_invariants(kind: str, payload: dict[str, Any]) -> list[str]:
             seen_docs.add(did)
 
     if kind == "review":
+        _, target = normalize_audit_direction(payload.get("audit_direction")).split("_to_")
+        suggestion = f"suggested_{target}"
+        terms = f"distinct_{target}_terms"
+        for finding in payload["consistency_findings"]:
+            if terms not in finding:
+                errors.append(f"Consistency finding {finding['concept_key']} requires {terms}")
         seen_items = set()
         for rec in payload.get("reviews", []):
             iid = rec["item_id"]
@@ -221,12 +244,15 @@ def _check_semantic_invariants(kind: str, payload: dict[str, Any]) -> list[str]:
                 errors.append(
                     f"Review {iid} has verdict={verdict!r} without substantive business_rationale"
                 )
-            if verdict == "建议修改" and not (rec.get("suggested_zh") or "").strip():
-                errors.append(f"Review {iid} has verdict='建议修改' but suggested_zh is empty")
+            if verdict != "保留" and not (rec[suggestion] or "").strip():
+                errors.append(f"Review {iid} has verdict={verdict!r} but {suggestion} is empty")
             if verdict == "建议修改" and not rec.get("evidence_refs"):
                 errors.append(f"Review {iid} has verdict='建议修改' but evidence_refs is empty")
 
     if kind == "delivery":
+        direction = normalize_audit_direction(payload.get("audit_direction"))
+        if tuple(payload["columns"]) != EXCEL_COLUMNS_BY_DIRECTION[direction]:
+            errors.append(f"Delivery columns do not match audit_direction={direction!r}")
         seen_sheets: set[str] = set()
         for sheet in payload.get("sheets", []):
             lowered = sheet["sheet_name"].lower()

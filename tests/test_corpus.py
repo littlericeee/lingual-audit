@@ -140,7 +140,7 @@ def _web_review(path: Path, bundle: dict, *, verdict: str = "建议修改") -> P
                     "domain_tag": "general_ui",
                     "en_text": bundle["query"]["en_text"],
                     "zh_text": bundle["query"]["zh_text"],
-                    "suggested_zh": "结算窗口" if verdict == "建议修改" else None,
+                    "suggested_zh": None if verdict == "保留" else "结算窗口",
                     "verdict": verdict,
                     "business_rationale": "Web evidence supports this terminology.",
                     "evidence_refs": [

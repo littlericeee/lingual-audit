@@ -16,6 +16,7 @@
     "readback_verified"
   ],
   "properties": {
+    "audit_direction": { "$ref": "common.schema.json#/$defs/audit_direction" },
     "contract_version": { "$ref": "common.schema.json#/$defs/contract_version" },
     "run_id": { "$ref": "common.schema.json#/$defs/run_id" },
     "exported_at": { "$ref": "common.schema.json#/$defs/iso_datetime" },
@@ -23,13 +24,9 @@
     "workbook_sha256": { "$ref": "common.schema.json#/$defs/sha256" },
     "columns": {
       "type": "array",
-      "const": [
-        "页面层级",
-        "系统英文",
-        "系统中文",
-        "AI 建议中文",
-        "比对结论",
-        "修改理由与业务依据"
+      "enum": [
+        ["页面层级", "系统英文", "系统中文", "AI 建议中文", "比对结论", "修改理由与业务依据"],
+        ["页面层级", "系统中文", "系统英文", "AI 建议英文", "比对结论", "修改理由与业务依据"]
       ]
     },
     "include_summary_sheets": { "type": "boolean", "default": false },

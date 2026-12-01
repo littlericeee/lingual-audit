@@ -18,6 +18,7 @@
     "task_units"
   ],
   "properties": {
+    "audit_direction": { "$ref": "common.schema.json#/$defs/audit_direction" },
     "contract_version": { "$ref": "common.schema.json#/$defs/contract_version" },
     "run_id": { "$ref": "common.schema.json#/$defs/run_id" },
     "created_at": { "$ref": "common.schema.json#/$defs/iso_datetime" },

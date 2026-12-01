@@ -94,6 +94,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 run_id=args.run_id,
                 app_label=args.app_label,
                 depth=args.depth,
+                audit_direction=args.direction,
                 target_region=args.target_region,
                 target_locale=args.target_locale,
                 policy_version=args.policy_version,
@@ -172,6 +173,7 @@ def _cmd_retrieve(args: argparse.Namespace) -> int:
         bundles = retrieve_for_page(
             db_path=Path(args.db_path),
             page_inventory_path=Path(args.page_file),
+            direction=args.direction,
             target_region=args.target_region,
             target_locale=args.target_locale,
             policy_path=Path(args.policy) if args.policy else None,
@@ -201,6 +203,7 @@ def _cmd_review(args: argparse.Namespace) -> int:
     try:
         if args.review_action == "prepare":
             res = prepare_review_packets(
+                direction=args.direction,
                 db_path=Path(args.db_path),
                 records_dir=Path(args.records_dir),
                 output_path=Path(args.output),
@@ -327,6 +330,14 @@ def _cmd_explore(args: argparse.Namespace) -> int:
         return _emit_command_error(exc)
 
 
+def _add_audit_direction(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--direction", choices=("en-to-zh", "zh-to-en", "en_to_zh", "zh_to_en"),
+        default="en-to-zh", help="Source and target languages of the audit.",
+    )
+    parser.add_argument("--target-locale", help="Defaults to zh-CN for en-to-zh or en-US for zh-to-en.")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="lingual-audit",
@@ -367,7 +378,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rinit.add_argument("--industry", default="general")
     p_rinit.add_argument("--depth", default="standard", choices=["quick", "standard", "thorough"])
     p_rinit.add_argument("--target-region", default="CN_MAINLAND")
-    p_rinit.add_argument("--target-locale", default="zh-CN")
+    _add_audit_direction(p_rinit)
     p_rinit.add_argument("--policy-version", default="1.0.0")
     p_rinit.add_argument("--menus", help="Comma-separated declared menu names.")
     p_rinit.set_defaults(func=_cmd_run)
@@ -410,7 +421,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ret.add_argument("--db-path", required=True)
     p_ret.add_argument("--page-file", required=True)
     p_ret.add_argument("--target-region", default="CN_MAINLAND")
-    p_ret.add_argument("--target-locale", default="zh-CN")
+    _add_audit_direction(p_ret)
     p_ret.add_argument("--policy", help="Optional authority_policy.json path.")
     p_ret.add_argument("--top-k", type=int, default=8)
     p_ret.add_argument("--mode", default="glossary_fts", choices=["glossary_fts", "hybrid_vector", "hybrid_vector_rerank"])
@@ -424,7 +435,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rprep.add_argument("--records-dir", required=True)
     p_rprep.add_argument("--output", required=True)
     p_rprep.add_argument("--target-region", default="CN_MAINLAND")
-    p_rprep.add_argument("--target-locale", default="zh-CN")
+    _add_audit_direction(p_rprep)
     p_rprep.add_argument("--policy", help="Optional authority_policy.json path.")
     p_rprep.add_argument("--mode", default="glossary_fts")
     p_rprep.set_defaults(func=_cmd_review)

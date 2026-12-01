@@ -22,6 +22,7 @@
   "conflict_rules": {
     "preserve_regional_variants": true,
     "forbid_en_only_as_target_translation": true,
+    "forbid_zh_only_as_target_translation": true,
     "flag_same_scope_conflict": true
   }
 }

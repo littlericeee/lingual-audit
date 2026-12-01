@@ -23,7 +23,7 @@ from openpyxl.worksheet.worksheet import Worksheet
 
 from lingual_audit.contracts import (
     CONTRACT_VERSION,
-    EXCEL_COLUMNS,
+    EXCEL_COLUMNS_BY_DIRECTION,
     VERDICT_STYLES,
     ContractValidationError,
     sha256_file,
@@ -34,9 +34,6 @@ from lingual_audit.state import atomic_write_json, utc_now_iso
 
 _SUMMARY_SHEETS = ("_Summary", "_Consistency")
 _ILLEGAL_TITLE = re.compile(r"[:\\/?*\[\]\x00-\x1f]")
-_ROW_FIELDS = (
-    "hierarchy_path", "en_text", "zh_text", "suggested_zh", "verdict", "business_rationale"
-)
 _WRAP = Alignment(vertical="top", wrap_text=True)
 
 
@@ -52,8 +49,11 @@ def _load_payload(kind: str, path: Path) -> dict[str, Any]:
     return payload
 
 
-def _row_values(review: dict[str, Any]) -> list[str]:
-    return [review[field] or "" for field in _ROW_FIELDS]
+def _row_values(review: dict[str, Any], direction: str) -> list[str]:
+    source, target = direction.split("_to_")
+    fields = ("hierarchy_path", f"{source}_text", f"{target}_text", f"suggested_{target}",
+              "verdict", "business_rationale")
+    return [review[field] or "" for field in fields]
 
 
 def _row_hash(values: Sequence[str]) -> str:
@@ -103,31 +103,28 @@ def _format_sheet(
     sheet.auto_filter.ref = sheet.dimensions
 
 
-def _append_summaries(
-    workbook: Workbook, sheets: list[dict[str, Any]], review: dict[str, Any]
-) -> None:
-    summary = workbook.create_sheet(_SUMMARY_SHEETS[0])
+def _summary_tables(
+    sheets: list[dict[str, Any]], review: dict[str, Any]
+) -> Iterator[tuple[str, tuple[str, ...], tuple[int, ...], Sequence[tuple[str, ...]]]]:
     counts = Counter(item["verdict"] for item in review["reviews"])
     summary_rows = [("结论", verdict, str(counts[verdict])) for verdict in VERDICT_STYLES]
     summary_rows.extend(("菜单", sheet["sheet_name"], str(sheet["row_count"])) for sheet in sheets)
-    for row_number, values in enumerate(summary_rows, start=2):
-        _write_row(summary, row_number, values)
-    _format_sheet(summary, ("统计类型", "名称", "数量"), (16, 36, 12))
+    yield _SUMMARY_SHEETS[0], ("统计类型", "名称", "数量"), (16, 36, 12), summary_rows
 
-    consistency = workbook.create_sheet(_SUMMARY_SHEETS[1])
-    for row_number, finding in enumerate(review["consistency_findings"], start=2):
-        _write_row(consistency, row_number, (
+    target = review.get("audit_direction", "en_to_zh").split("_to_")[1]
+    headers = ("概念", "领域", "英文术语" if target == "en" else "中文术语", "条目 ID", "严重度", "备注")
+    findings = [
+        (
             finding["concept_key"],
             finding["domain_tag"],
-            json.dumps(finding["distinct_zh_terms"], ensure_ascii=False),
+            json.dumps(finding[f"distinct_{target}_terms"], ensure_ascii=False),
             ", ".join(finding["item_ids"]),
             finding["severity"],
             finding.get("note", ""),
-        ))
-    _format_sheet(
-        consistency, ("概念", "领域", "中文术语", "条目 ID", "严重度", "备注"),
-        (28, 20, 36, 30, 24, 50),
-    )
+        )
+        for finding in review["consistency_findings"]
+    ]
+    yield _SUMMARY_SHEETS[1], headers, (28, 20, 36, 30, 24, 50), findings
 
 
 def _save_workbook(workbook: Workbook, path: Path) -> None:
@@ -178,6 +175,8 @@ def export_workbook(
     """Export per-menu worksheets and publish the manifest after read-back passes."""
     menu_map = _load_payload("menu_map", menu_map_path)
     review = _load_payload("review", review_path)
+    direction = review.get("audit_direction", "en_to_zh")
+    columns = EXCEL_COLUMNS_BY_DIRECTION[direction]
     inputs = {menu_map_path.resolve(), review_path.resolve()}
     outputs = {output_xlsx.resolve(), manifest_output.resolve()}
     if len(outputs) != 2 or inputs & outputs:
@@ -206,7 +205,7 @@ def export_workbook(
         title = _sheet_name(label, menu_id, used_names)
         sheet = workbook.create_sheet(title)
         for row_number, item in enumerate(items, start=2):
-            values = _row_values(item)
+            values = _row_values(item, direction)
             _write_row(sheet, row_number, values)
             verdict = item["verdict"]
             style = VERDICT_STYLES[verdict]
@@ -219,14 +218,18 @@ def export_workbook(
                 "sheet_name": title, "row_number": row_number, "item_id": item["item_id"],
                 "verdict": verdict, "row_hash": _row_hash(values),
             })
-        _format_sheet(sheet, EXCEL_COLUMNS, (42, 34, 28, 28, 17, 58))
+        _format_sheet(sheet, columns, (42, 34, 28, 28, 17, 58))
         sheets.append({
             "menu_id": menu_id, "sheet_name": title,
             "menu_hierarchy_zh": " > ".join(hierarchy), "row_count": len(items),
         })
 
     if include_summary_sheets:
-        _append_summaries(workbook, sheets, review)
+        for name, headers, widths, rows in _summary_tables(sheets, review):
+            sheet = workbook.create_sheet(name)
+            for number, values in enumerate(rows, start=2):
+                _write_row(sheet, number, values)
+            _format_sheet(sheet, headers, widths)
     if not workbook.worksheets:
         raise ValueError("Cannot export an Excel workbook with no deliverable sheets")
 
@@ -246,7 +249,8 @@ def export_workbook(
             "exported_at": utc_now_iso(),
             "workbook_rel_path": workbook_rel_path,
             "workbook_sha256": sha256_file(workbook_path),
-            "columns": list(EXCEL_COLUMNS),
+            "audit_direction": direction,
+            "columns": list(columns),
             "sheets": sheets,
             "row_mappings": mappings,
             "include_summary_sheets": include_summary_sheets,
@@ -281,10 +285,20 @@ def _check_workbook_safety(workbook: Workbook, errors: list[str]) -> None:
 def _check_rows(
     workbook: Workbook, manifest: dict[str, Any], review: dict[str, Any], errors: list[str]
 ) -> tuple[int, int]:
+    direction = review.get("audit_direction", "en_to_zh")
+    columns = EXCEL_COLUMNS_BY_DIRECTION[direction]
+    if manifest.get("audit_direction", "en_to_zh") != direction:
+        errors.append("Manifest audit_direction differs from the review")
     declarations = {sheet["sheet_name"]: sheet for sheet in manifest["sheets"]}
     expected_names = list(declarations)
     if manifest.get("include_summary_sheets", False):
         expected_names.extend(_SUMMARY_SHEETS)
+        for name, headers, _, rows in _summary_tables(manifest["sheets"], review):
+            if name in workbook.sheetnames:
+                sheet = workbook[name]
+                if (sheet.max_column != len(headers) or sheet.max_row != len(rows) + 1
+                        or list(sheet.values) != [headers, *rows]):
+                    errors.append(f"{name}: worksheet headers or contents differ from the review")
     if workbook.sheetnames != expected_names:
         errors.append("Workbook sheet names or order differ from the manifest")
     if len({sheet["menu_id"] for sheet in declarations.values()}) != len(declarations):
@@ -299,9 +313,9 @@ def _check_rows(
         if sheet is None:
             errors.append(f"Missing menu worksheet {name!r}")
             continue
-        if sheet.max_column != len(EXCEL_COLUMNS) or tuple(
-            sheet.cell(1, column).value for column in range(1, len(EXCEL_COLUMNS) + 1)
-        ) != EXCEL_COLUMNS:
+        if sheet.max_column != len(columns) or tuple(
+            sheet.cell(1, column).value for column in range(1, len(columns) + 1)
+        ) != columns:
             errors.append(f"{name}: expected exact six-column headers")
         last_rows[name] = sheet.max_row
         if last_rows[name] != declaration["row_count"] + 1:
@@ -334,7 +348,7 @@ def _check_rows(
             continue
 
         checked_rows += 1
-        cells = [sheet.cell(row_number, column) for column in range(1, len(EXCEL_COLUMNS) + 1)]
+        cells = [sheet.cell(row_number, column) for column in range(1, len(columns) + 1)]
         values = []
         for cell in cells:
             if cell.number_format != "@" or not (
@@ -352,7 +366,7 @@ def _check_rows(
                 errors.append(f"{location}: mapped to the wrong review menu")
             if mapping["verdict"] != item["verdict"]:
                 errors.append(f"{location}: manifest verdict differs from the review")
-            if values != _row_values(item):
+            if values != _row_values(item, direction):
                 errors.append(f"{location}: cell text differs from the review")
 
         verdict = item["verdict"] if item is not None else mapping["verdict"]

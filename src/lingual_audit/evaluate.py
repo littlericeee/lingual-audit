@@ -12,6 +12,7 @@ from lingual_audit.contracts import (
     CONTRACT_VERSION,
     VALID_VERDICTS,
     ContractValidationError,
+    normalize_audit_direction,
     validate_payload,
 )
 from lingual_audit.retrieval import (
@@ -31,24 +32,31 @@ _CITATION_FIELDS = ("evidence_id", "doc_id", "doc_version", "excerpt_hash")
 
 def predict_from_bundle(item: dict[str, Any], bundle: dict[str, Any]) -> dict[str, Any]:
     """Use only directly supported translations and preserve uncertainty."""
+    direction = normalize_audit_direction(bundle.get("audit_direction"))
+    source, target = direction.split("_to_")
     authoritative = [
-        candidate for candidate in bundle["candidates"] if supports_translation(candidate)
+        candidate for candidate in bundle["candidates"] if supports_translation(candidate, direction)
     ]
+    # supports_translation skips blank terms as well as out-of-scope evidence.
     first = authoritative[0] if authoritative else None
     flags = bundle["conflict_flags"]
-    term = None
-    observed = normalize_text(item.get("zh_text"))
+    term = first[f"candidate_{target}"] if first else None
+    observed = normalize_text(item.get(f"{target}_text"))
     declared_key = normalize_text(item.get("i18n_key_or_code"))
-    status = item.get("zh_status")
+    status = item.get(f"{target}_status")
     if flags["same_scope_conflict"]:
         verdict, citations = "来源冲突", authoritative
+        if first is None:
+            # Retrieval records ranked conflicting terms before truncating the candidate list.
+            terms = flags.get(f"conflicting_{target}_terms", [])
+            term = next((value for value in terms if value.strip()), None)
     elif (
         first is None
         or flags["no_authoritative_hit"]
-        or flags["en_only_evidence"]
+        or flags.get(f"{source}_only_evidence", False)
         or status in {"not_observed", "single_language_embedded", "pairing_pending"}
     ):
-        verdict, citations = "待核对", bundle["candidates"][:1]
+        verdict, citations = "待核对", [first] if first else bundle["candidates"][:1]
     elif (
         status == "missing_or_raw_key"
         or _RAW_KEY.fullmatch(observed)
@@ -56,14 +64,12 @@ def predict_from_bundle(item: dict[str, Any], bundle: dict[str, Any]) -> dict[st
         or not observed
     ):
         verdict, citations = "缺译", [first]
-        term = first["candidate_zh"]
     else:
-        term = first["candidate_zh"]
         verdict = "保留" if normalize_text(term) == observed else "建议修改"
         citations = [first]
     return {
         "verdict": verdict,
-        "suggested_zh": term,
+        f"suggested_{target}": term,
         "evidence_refs": [
             {field: candidate[field] for field in _CITATION_FIELDS} for candidate in citations
         ],

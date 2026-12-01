@@ -3,6 +3,11 @@
   "$id": "https://lingual-audit.local/contracts/common.schema.json",
   "title": "Common Domain-Agnostic Definitions for lingual-audit",
   "$defs": {
+    "audit_direction": {
+      "type": "string",
+      "enum": ["en_to_zh", "zh_to_en"],
+      "default": "en_to_zh"
+    },
     "contract_version": {
       "type": "string",
       "const": "1.0.0"

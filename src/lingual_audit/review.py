@@ -11,6 +11,7 @@ from typing import Any
 from lingual_audit.contracts import (
     CONTRACT_VERSION,
     ContractValidationError,
+    normalize_audit_direction,
     validate_payload,
 )
 from lingual_audit.retrieval import (
@@ -36,11 +37,13 @@ def prepare_review_packets(
     records_dir: Path,
     output_path: Path,
     target_region: str = "CN_MAINLAND",
-    target_locale: str = "zh-CN",
+    target_locale: str | None = None,
     policy_path: Path | None = None,
     mode: str = "glossary_fts",
+    direction: str = "en_to_zh",
 ) -> dict[str, Any]:
     """Write all observed items and their controlled evidence atomically."""
+    direction = normalize_audit_direction(direction)
     policy = load_authority_policy(policy_path, target_region)
     with read_index(db_path) as db:
         snapshot = snapshot_hash(db)
@@ -58,6 +61,7 @@ def prepare_review_packets(
             target_locale,
             policy_path,
             mode=mode,
+            direction=direction,
         )
         for item, bundle in zip(page["items"], bundles, strict=True):
             if bundle["corpus_snapshot_hash"] != snapshot:
@@ -84,6 +88,7 @@ def prepare_review_packets(
         output_path,
         {
             "contract_version": CONTRACT_VERSION,
+            "audit_direction": direction,
             "corpus_snapshot_hash": snapshot,
             "policy_version": policy["policy_version"],
             "items": packets,
@@ -164,6 +169,8 @@ def validate_reviews_against_index(
     if errors:
         return _validation_result(errors)
 
+    direction = normalize_audit_direction(review.get("audit_direction"))
+    source, _ = direction.split("_to_")
     observed = _observations(records_dir, errors) if records_dir is not None else None
     if packets_path is not None and not packets_path.is_file():
         return _validation_result([f"Packets file does not exist: {packets_path}"])
@@ -177,10 +184,14 @@ def validate_reviews_against_index(
     if packets_path is not None:
         try:
             packets = _read_json(packets_path)
+            if packets.get("audit_direction", direction) != direction:
+                errors.append("Prepared packets audit_direction differs from the review")
             allowed_citations = {}
             identity_fields = ("evidence_id", "doc_id", "doc_version", "excerpt_hash")
             for packet in packets["items"]:
                 bundle = packet["evidence_bundle"]
+                if bundle.get("audit_direction", direction) != direction:
+                    errors.append(f"{bundle['item_id']}: evidence bundle audit_direction differs from the review")
                 item_id = bundle["item_id"]
                 allowed = allowed_citations.setdefault(item_id, set())
                 for candidate in bundle.get("candidates", []):
@@ -223,11 +234,12 @@ def validate_reviews_against_index(
                 errors.append(f"{item_id}: 建议修改 requires at least one verified citation")
             elif item["verdict"] == "建议修改" and all(
                     citation["support_type"] == "concept_definition_only"
-                    or citation["language_scope"] == "en_only"
+                    or citation["language_scope"] == f"{source}_only"
                     for citation in verified
                 ):
                 errors.append(
-                    f"{item_id}: 建议修改 requires a verified citation that is neither EN-only nor concept-definition-only"
+                    f"{item_id}: 建议修改 requires a verified citation that is neither "
+                    f"{source.upper()}-only nor concept-definition-only"
                 )
 
             if observed is not None:
@@ -256,20 +268,21 @@ def check_cross_menu_consistency(review_path: Path) -> dict[str, Any]:
     if errors:
         raise ContractValidationError(errors)
 
+    source, target = normalize_audit_direction(review.get("audit_direction")).split("_to_")
     by_concept = defaultdict(list)
-    by_english = defaultdict(list)
+    by_source = defaultdict(list)
     for item in review["reviews"]:
         verdict = item["verdict"]
-        term = item["suggested_zh"] if verdict == "建议修改" else item["zh_text"]
+        term = item[f"suggested_{target}"] if verdict == "建议修改" else item[f"{target}_text"]
         if verdict in {"单语限制", "待核对"} or not normalize_text(term):
             continue
-        en = normalize_text(item["en_text"])
-        concept = item.get("concept_id") or en
+        source_text = normalize_text(item[f"{source}_text"])
+        concept = item.get("concept_id") or source_text
         domain = item.get("domain_tag")
         if concept:
             by_concept[concept, domain].append((item, term))
-        if en and domain:
-            by_english[en].append((item, term))
+        if source_text and domain:
+            by_source[source_text].append((item, term))
 
     findings = []
     for (concept, domain), items in sorted(
@@ -285,22 +298,22 @@ def check_cross_menu_consistency(review_path: Path) -> dict[str, Any]:
                 {
                     "concept_key": concept,
                     "domain_tag": domain or "unspecified",
-                    "distinct_zh_terms": terms,
+                    f"distinct_{target}_terms": terms,
                     "item_ids": [item["item_id"] for item, _ in items],
                     "severity": "conflict",
                 }
             )
     conflict_count = len(findings)
 
-    for en, items in sorted(by_english.items()):
+    for source_text, items in sorted(by_source.items()):
         domains = sorted({item["domain_tag"] for item, _ in items})
         terms = _distinct_terms(items)
         if len(domains) >= 2 and len(terms) >= 2:
             findings.append(
                 {
-                    "concept_key": en,
+                    "concept_key": source_text,
                     "domain_tag": domains[0],
-                    "distinct_zh_terms": terms,
+                    f"distinct_{target}_terms": terms,
                     "item_ids": [item["item_id"] for item, _ in items],
                     "severity": "advisory_polysemy",
                     "note": ", ".join(domains),

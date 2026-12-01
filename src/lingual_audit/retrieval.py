@@ -16,6 +16,7 @@ from typing import Any
 from lingual_audit.contracts import (
     CONTRACT_VERSION,
     ContractValidationError,
+    normalize_audit_direction,
     validate_payload,
 )
 from lingual_audit.state import default_authority_policy
@@ -25,6 +26,7 @@ _SCOPE_ORDER = (
     "in_scope",
     "regional_variant",
     "en_definition_only",
+    "zh_definition_only",
     "cross_domain_reference",
     "out_of_scope",
 )
@@ -88,15 +90,22 @@ def _applicability(
     locale: str,
     policy: dict[str, Any],
     bilingual_term: bool,
+    direction: str = "en_to_zh",
 ) -> str:
+    source, _ = direction.split("_to_")
     if row["support_type"] == "concept_definition_only" or (
-        policy["conflict_rules"]["forbid_en_only_as_target_translation"]
-        and row["language_scope"] == "en_only"
+        policy["conflict_rules"].get(f"forbid_{source}_only_as_target_translation", True)
+        and row["language_scope"] == f"{source}_only"
     ):
-        return "en_definition_only"
+        return f"{source}_definition_only"
     domain_matches = bool(domains.intersection(json.loads(row["domain_tags_json"])))
+    doc_locale = (row["target_locale"] or "").lower()
+    bilingual_source_locale = (
+        direction == "zh_to_en" and locale.lower().startswith("en")
+        and row["language_scope"] == "bilingual_en_zh" and doc_locale.startswith("zh")
+    )
     region_matches = row["region_scope"] in regions and (
-        row["target_locale"] is None or row["target_locale"].lower() == locale.lower()
+        row["target_locale"] is None or doc_locale == locale.lower() or bilingual_source_locale
     )
     if domain_matches and region_matches:
         return "in_scope"
@@ -107,11 +116,12 @@ def _applicability(
     return "out_of_scope"
 
 
-def supports_translation(candidate: dict[str, Any]) -> bool:
+def supports_translation(candidate: dict[str, Any], direction: str = "en_to_zh") -> bool:
+    _, target = normalize_audit_direction(direction).split("_to_")
     return (
         candidate["applicability"] == "in_scope"
         and candidate["support_type"] == "bilingual_equivalent"
-        and bool(normalize_text(candidate.get("candidate_zh")))
+        and bool(normalize_text(candidate.get(f"candidate_{target}")))
     )
 
 
@@ -210,14 +220,28 @@ def _recall(
     item: dict[str, Any],
     context: list[str],
     mode: str,
+    direction: str = "en_to_zh",
 ) -> tuple[
     dict[tuple[str, str], dict[str, int]], str, dict[tuple[str, str], int], set[tuple[str, str]]
 ]:
     hits: dict[tuple[str, str], dict[str, int]] = defaultdict(dict)
     en = normalize_text(item.get("en_text"))
+    zh = normalize_text(item.get("zh_text"))
+    reverse = direction == "zh_to_en"
     code = normalize_text(item.get("i18n_key_or_code"))
-    words = _WORD.findall(en)
-    if en or code:
+    words = _WORD.findall(zh if reverse else en)
+    if reverse and (zh or code):
+        for row in db.execute(
+            """
+            SELECT glossary_id FROM glossary_entries
+            WHERE (? != '' AND zh_normalized = ?)
+               OR (? != '' AND normalize_text(field_code) = ?)
+               OR (? != '' AND normalize_text(field_code) = ?)
+            """,
+            (zh, zh, code, code, zh, zh),
+        ):
+            hits["glossary", row["glossary_id"]]["exact_glossary"] = 1
+    elif not reverse and (en or code):
         for row in db.execute(
             """
             SELECT glossary_id, normalize_text(en_normalized) = ? AS exact
@@ -235,9 +259,13 @@ def _recall(
             channel = "exact_glossary" if row["exact"] and en else "alias_glossary"
             hits["glossary", row["glossary_id"]][channel] = 1
 
-    zh = normalize_text(item.get("zh_text"))
-    primary_bigrams = cjk_bigrams(en if en else zh)
-    secondary_bigrams = cjk_bigrams(zh) if en else []
+    if reverse:
+        from lingual_audit.corpus.normalize import cjk_bigrams as indexed_cjk_bigrams
+
+        primary_bigrams = indexed_cjk_bigrams(zh).split()
+    else:
+        primary_bigrams = cjk_bigrams(en or zh)
+    secondary_bigrams = cjk_bigrams(zh) if en and not reverse else []
     contextual_ranks = {}
     secondary_hits = set()
     context_phrases = list(
@@ -254,7 +282,7 @@ def _recall(
         ),
         ("chunk", "chunks_fts", "chunk_id", "text_normalized", "text_normalized", "cjk_bigrams"),
     ):
-        if words:
+        if words and (not reverse or kind == "chunk"):
             expression = f"{text_columns} : {_phrase(words)}"
             for evidence_id, rank in _fts_ranks(db, table, key, expression).items():
                 hits[kind, evidence_id]["fts_bm25"] = rank
@@ -287,7 +315,9 @@ def _source_rows(
     db: sqlite3.Connection,
     kind: str,
     ids: list[str],
+    direction: str = "en_to_zh",
 ) -> Iterator[sqlite3.Row]:
+    locale_column = "d.target_locale" if direction == "zh_to_en" else "e.target_locale"
     table, key, text = (
         (
             "glossary_entries",
@@ -313,7 +343,7 @@ def _source_rows(
         yield from db.execute(
             f"""
             SELECT e.{key} AS evidence_id, e.doc_id, e.doc_version, e.domain_tags_json,
-                   e.target_locale, e.region_scope, e.normative_level, e.support_type,
+                   {locale_column} AS target_locale, e.region_scope, e.normative_level, e.support_type,
                    e.locator_json, e.excerpt_hash,
                    d.publisher, d.title, d.short_citation, d.language_scope, d.canonical_group,
                    {text}
@@ -330,13 +360,18 @@ def _rank_candidates(
     query: dict[str, Any],
     policy: dict[str, Any],
     mode: str,
+    direction: str = "en_to_zh",
 ) -> tuple[list[dict[str, Any]], str]:
+    source, target = direction.split("_to_")
+    candidate_field = f"candidate_{target}"
     domain = query["domain_tag"]
     domains = _domain_scope(domain, policy)
     region = query["target_region"]
     regions = policy["region_fallback_order"].get(region, [region])
     precedence = policy["normative_precedence"]
-    observed_labels = {normalize_text(query[field]) for field in ("en_text", "zh_text")}
+    observed_labels = {normalize_text(query[f"{source}_text"])}
+    if direction == "en_to_zh":
+        observed_labels.add(normalize_text(query["zh_text"]))
     context_labels = [
         label
         for value in [
@@ -346,18 +381,21 @@ def _rank_candidates(
         ]
         if (label := normalize_text(value)) and label not in observed_labels
     ]
-    hits, effective_mode, contextual_ranks, secondary_hits = _recall(db, item, context_labels, mode)
+    hits, effective_mode, contextual_ranks, secondary_hits = _recall(
+        db, item, context_labels, mode, direction
+    )
     context = " ".join(context_labels)
     context_words = set(_WORD.findall(context)) | set(cjk_bigrams(context))
-    context_words.difference_update(_WORD.findall(normalize_text(query["en_text"])))
+    context_words.difference_update(_WORD.findall(normalize_text(query[f"{source}_text"])))
+    observed_target = normalize_text(query[f"{target}_text"])
     ranked = []
     for kind in ("glossary", "chunk"):
         ids = [evidence_id for source_kind, evidence_id in hits if source_kind == kind]
-        for row in _source_rows(db, kind, ids):
+        for row in _source_rows(db, kind, ids, direction):
             if not row["excerpt"]:
                 continue
             evidence_id = row["evidence_id"]
-            zh = row["zh_term"] if row["pairing_verified"] else None
+            term = row[f"{target}_term"] if row["pairing_verified"] else None
             scope = _applicability(
                 row,
                 domains,
@@ -365,7 +403,8 @@ def _rank_candidates(
                 query["target_locale"],
                 policy,
                 row["support_type"] == "bilingual_equivalent"
-                and (bool(normalize_text(zh)) or kind == "chunk"),
+                and (bool(normalize_text(term)) or kind == "chunk"),
+                direction,
             )
             if (
                 scope == "regional_variant"
@@ -379,7 +418,7 @@ def _rank_candidates(
                     filter(
                         None,
                         (
-                            row["en_term"],
+                            row[f"{source}_term"],
                             row["definition"],
                             row["field_code"],
                             row["excerpt"],
@@ -394,6 +433,9 @@ def _rank_candidates(
                 )
             )
             tier = row["normative_level"]
+            secondary_match = (kind, evidence_id) in secondary_hits
+            if direction == "zh_to_en":
+                secondary_match = bool(observed_target) and normalize_text(term) == observed_target
             sort_key = (
                 _SCOPE_ORDER.index(scope),
                 precedence.index(tier) if tier in precedence else len(precedence),
@@ -401,7 +443,7 @@ def _rank_candidates(
                 "exact_glossary" not in ranks,
                 -overlap,
                 contextual_ranks.get((kind, evidence_id), math.inf),
-                (kind, evidence_id) not in secondary_hits,
+                not secondary_match,
                 kind,
                 evidence_id,
             )
@@ -426,7 +468,7 @@ def _rank_candidates(
             candidate.update(
                 source_kind=kind,
                 applicability=scope,
-                candidate_zh=zh,
+                **{candidate_field: term},
                 channels=list(ranks),
                 score=score,
                 domain_tags=json.loads(row["domain_tags_json"]),
@@ -438,7 +480,7 @@ def _rank_candidates(
     seen_mirrors = set()
     for _, candidate in sorted(ranked, key=lambda entry: entry[0]):
         group = candidate["canonical_group"]
-        term = normalize_text(candidate["candidate_zh"])
+        term = normalize_text(candidate[candidate_field])
         if group and term:
             if (group, term) in seen_mirrors:
                 continue
@@ -452,11 +494,16 @@ def _retrieve(
     item: dict[str, Any],
     domain_tag: str,
     target_region: str,
-    target_locale: str,
+    target_locale: str | None,
     policy: dict[str, Any],
     top_k: int,
     mode: str,
+    direction: str = "en_to_zh",
 ) -> dict[str, Any]:
+    direction = normalize_audit_direction(direction)
+    source, target = direction.split("_to_")
+    if target_locale is None:
+        target_locale = "en-US" if target == "en" else "zh-CN"
     if mode not in _MODES:
         raise ValueError(f"Unsupported retrieval mode: {mode!r}")
     if top_k < 0:
@@ -470,29 +517,33 @@ def _retrieve(
         "target_locale": target_locale,
     }
     query.update({key: item[key] for key in ("control_type", "sibling_labels") if key in item})
-    candidates, effective_mode = _rank_candidates(db, item, query, policy, mode)
+    candidates, effective_mode = _rank_candidates(db, item, query, policy, mode, direction)
     terms: dict[str, str] = {}
     for candidate in candidates:
-        if supports_translation(candidate):
-            terms.setdefault(normalize_text(candidate["candidate_zh"]), candidate["candidate_zh"])
+        if supports_translation(candidate, direction):
+            term = candidate[f"candidate_{target}"]
+            terms.setdefault(normalize_text(term), term)
     conflict = len(terms) > 1 and policy["conflict_rules"]["flag_same_scope_conflict"]
+    flags = {
+        "same_scope_conflict": conflict,
+        "regional_variant_present": any(c["applicability"] == "regional_variant" for c in candidates),
+        "en_only_evidence": False,
+        "no_authoritative_hit": not terms,
+        "conflicting_zh_terms": [],
+    }
+    flags[f"{source}_only_evidence"] = not terms and any(
+        c["applicability"] == f"{source}_definition_only" for c in candidates
+    )
+    flags[f"conflicting_{target}_terms"] = list(terms.values()) if conflict else []
     return {
+        **({"audit_direction": direction} if direction == "zh_to_en" else {}),
         "contract_version": CONTRACT_VERSION,
         "item_id": item["item_id"],
         "corpus_snapshot_hash": snapshot_hash(db),
         "retrieval_mode": effective_mode,
         "query": query,
         "candidates": candidates[:top_k],
-        "conflict_flags": {
-            "same_scope_conflict": conflict,
-            "regional_variant_present": any(
-                c["applicability"] == "regional_variant" for c in candidates
-            ),
-            "en_only_evidence": not terms
-            and any(c["applicability"] == "en_definition_only" for c in candidates),
-            "no_authoritative_hit": not terms,
-            "conflicting_zh_terms": list(terms.values()) if conflict else [],
-        },
+        "conflict_flags": flags,
     }
 
 
@@ -501,25 +552,29 @@ def retrieve_for_item(
     item: dict[str, Any],
     domain_tag: str,
     target_region: str = "CN_MAINLAND",
-    target_locale: str = "zh-CN",
+    target_locale: str | None = None,
     policy_path: Path | None = None,
     top_k: int = 8,
     mode: str = "glossary_fts",
+    direction: str = "en_to_zh",
 ) -> dict[str, Any]:
     """Retrieve controlled evidence for a UI item."""
     policy = load_authority_policy(policy_path, target_region)
     with read_index(db_path) as db:
-        return _retrieve(db, item, domain_tag, target_region, target_locale, policy, top_k, mode)
+        return _retrieve(
+            db, item, domain_tag, target_region, target_locale, policy, top_k, mode, direction
+        )
 
 
 def retrieve_for_page(
     db_path: Path,
     page_inventory_path: Path,
     target_region: str = "CN_MAINLAND",
-    target_locale: str = "zh-CN",
+    target_locale: str | None = None,
     policy_path: Path | None = None,
     top_k: int = 8,
     mode: str = "glossary_fts",
+    direction: str = "en_to_zh",
 ) -> list[dict[str, Any]]:
     """Retrieve every item using the inventory's declared domain and one SQLite snapshot."""
     page = json.loads(page_inventory_path.read_text(encoding="utf-8"))
@@ -527,7 +582,8 @@ def retrieve_for_page(
     with read_index(db_path) as db:
         return [
             _retrieve(
-                db, item, page["domain_tag"], target_region, target_locale, policy, top_k, mode
+                db, item, page["domain_tag"], target_region, target_locale, policy, top_k, mode,
+                direction,
             )
             for item in page["items"]
         ]

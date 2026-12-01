@@ -34,6 +34,7 @@
     "run": {
       "status": "implemented",
       "subcommands": ["init", "status", "resume"],
+      "init_options": { "--direction": "en-to-zh (default) or zh-to-en; underscores are also accepted. Default target locale is zh-CN or en-US respectively." },
       "summary": "Initialize, inspect, or safely resume an external audit workspace with atomic checkpointing and Markdown views."
     },
     "corpus": {
@@ -58,6 +59,7 @@
       "summary": "Record deterministic local web evidence, parse corpus documents into normalized glossary entries and chunks, then build a rebuildable SQLite FTS5 index."
     },
     "retrieve": {
+      "options": { "--direction": "en-to-zh (default) or zh-to-en; underscores are also accepted. Default target locale is zh-CN or en-US respectively." },
       "status": "planned",
       "planned_phase": "phase_1",
       "summary": "Query SQLite glossary + FTS5 (+ optional vector) using UI context and emit controlled evidence bundles."
@@ -66,6 +68,7 @@
       "status": "planned",
       "planned_phase": "phase_1",
       "subcommands": ["prepare", "ingest", "validate", "consistency"],
+      "prepare_options": { "--direction": "en-to-zh (default) or zh-to-en; underscores are also accepted. Default target locale is zh-CN or en-US respectively." },
       "validate_options": {
         "--packets": "Optional prepared packets.json path; defaults to <records-dir>/packets.json when present."
       },

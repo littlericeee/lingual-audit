@@ -13,6 +13,7 @@
     "consistency_findings"
   ],
   "properties": {
+    "audit_direction": { "$ref": "common.schema.json#/$defs/audit_direction" },
     "contract_version": { "$ref": "common.schema.json#/$defs/contract_version" },
     "run_id": { "$ref": "common.schema.json#/$defs/run_id" },
     "corpus_snapshot_hash": { "$ref": "common.schema.json#/$defs/sha256" },
@@ -29,7 +30,6 @@
           "hierarchy_path",
           "en_text",
           "zh_text",
-          "suggested_zh",
           "verdict",
           "business_rationale",
           "evidence_refs",
@@ -49,7 +49,14 @@
           },
           "en_text": { "type": ["string", "null"] },
           "zh_text": { "type": ["string", "null"] },
-          "suggested_zh": { "type": ["string", "null"] },
+          "suggested_zh": {
+            "type": ["string", "null"],
+            "description": "英文基准审译时，仅“保留”允许为 null 或空串。其余结论必须提供含非空白字符的建议中文。“来源冲突”选最推荐的译名，“待核对”、“单语限制”及“缺译”在缺少对译依据时按英文和界面上下文推测。"
+          },
+          "suggested_en": {
+            "type": ["string", "null"],
+            "description": "中文基准审译时，除“保留”外必须给出含非空白字符的建议英文。来源冲突时选最推荐的英文，缺少对译依据时按中文及界面上下文推测。"
+          },
           "verdict": { "$ref": "common.schema.json#/$defs/verdict" },
           "business_rationale": {
             "type": "string",
@@ -99,10 +106,10 @@
         "required": [
           "concept_key",
           "domain_tag",
-          "distinct_zh_terms",
           "item_ids",
           "severity"
         ],
+        "anyOf": [{ "required": ["distinct_zh_terms"] }, { "required": ["distinct_en_terms"] }],
         "properties": {
           "concept_key": { "type": "string", "minLength": 1 },
           "domain_tag": { "$ref": "common.schema.json#/$defs/domain_tag" },
@@ -111,6 +118,7 @@
             "minItems": 2,
             "items": { "type": "string" }
           },
+          "distinct_en_terms": { "type": "array", "minItems": 2, "items": { "type": "string" } },
           "item_ids": {
             "type": "array",
             "minItems": 2,
@@ -121,5 +129,35 @@
         }
       }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["audit_direction"],
+        "properties": { "audit_direction": { "const": "zh_to_en" } }
+      },
+      "then": {
+        "properties": {
+          "reviews": {
+            "items": {
+              "required": ["suggested_en"],
+              "if": { "properties": { "verdict": { "not": { "const": "保留" } } } },
+              "then": { "properties": { "suggested_en": { "type": "string", "minLength": 1 } } }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "reviews": {
+            "items": {
+              "required": ["suggested_zh"],
+              "if": { "properties": { "verdict": { "not": { "const": "保留" } } } },
+              "then": { "properties": { "suggested_zh": { "type": "string", "minLength": 1 } } }
+            }
+          }
+        }
+      }
+    }
+  ]
 }

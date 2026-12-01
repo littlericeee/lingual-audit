@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -110,8 +111,9 @@ def test_contracts_are_domain_agnostic_for_non_finance_industries() -> None:
     assert validate_payload("corpus_manifest", ehr_manifest) == []
 
 
-def test_review_schema_enforces_business_rationale_for_non_keep_verdicts() -> None:
-    bad_review = {
+@pytest.fixture
+def review_payload() -> dict[str, Any]:
+    return {
         "contract_version": CONTRACT_VERSION,
         "run_id": "RUN-20261127-0001",
         "corpus_snapshot_hash": "a" * 64,
@@ -128,56 +130,103 @@ def test_review_schema_enforces_business_rationale_for_non_keep_verdicts() -> No
                 "zh_text": "反对党",
                 "suggested_zh": "交易对手方",
                 "verdict": "建议修改",
-                "business_rationale": "",
-                "evidence_refs": [],
+                "business_rationale": (
+                    "外汇即期簿记语境下指交易契约对方机构，原译“反对党”为严重误译 [CN-FX-2025 §1.1]。"
+                ),
+                "evidence_refs": [
+                    {
+                        "evidence_id": "GLS-COUNTERPARTY",
+                        "doc_id": "DOC-CN-FX-2025",
+                        "doc_version": "2025",
+                        "excerpt_hash": "c" * 64,
+                    }
+                ],
                 "human_review_status": "pending",
             }
         ],
         "consistency_findings": [],
     }
-    errors = validate_payload("review", bad_review)
-    assert errors, "Expected non-保留 review with empty business_rationale to fail validation"
 
-    bad_review["reviews"][0]["business_rationale"] = (
-        "外汇即期簿记语境下指交易契约对方机构，原译“反对党”为严重误译 [CN-FX-2025 §1.1]。"
+
+def test_review_schema_enforces_business_rationale_for_non_keep_verdicts(
+    review_payload: dict[str, Any],
+) -> None:
+    review_payload["reviews"][0]["business_rationale"] = ""
+    errors = validate_payload("review", review_payload)
+    assert any("business_rationale" in error for error in errors)
+
+
+@pytest.mark.parametrize("verdict", ["建议修改", "缺译", "来源冲突", "单语限制", "待核对"])
+@pytest.mark.parametrize("suggested_zh", [None, "", "   "])
+def test_non_keep_requires_suggested_zh(
+    review_payload: dict[str, Any], verdict: str, suggested_zh: str | None
+) -> None:
+    row = review_payload["reviews"][0]
+    row["verdict"] = verdict
+    if verdict != "建议修改":
+        row["evidence_refs"] = []
+    assert validate_payload("review", review_payload) == []
+
+    row["suggested_zh"] = suggested_zh
+    errors = validate_payload("review", review_payload)
+    assert any("suggested_zh" in error for error in errors)
+
+
+@pytest.mark.parametrize("suggested_zh", [None, ""])
+def test_keep_allows_empty_rationale_and_suggested_zh(
+    review_payload: dict[str, Any], suggested_zh: str | None
+) -> None:
+    row = review_payload["reviews"][0]
+    row.update(
+        verdict="保留", zh_text="交易对手方", suggested_zh=suggested_zh,
+        business_rationale="", evidence_refs=[],
     )
-    bad_review["reviews"][0]["evidence_refs"] = [
-        {
-            "evidence_id": "GLS-COUNTERPARTY",
-            "doc_id": "DOC-CN-FX-2025",
-            "doc_version": "2025",
-            "excerpt_hash": "c" * 64,
-        }
-    ]
-    assert validate_payload("review", bad_review) == []
+    assert validate_payload("review", review_payload) == []
 
 
-def test_review_schema_allows_empty_rationale_for_keep_verdict() -> None:
-    keep_review = {
-        "contract_version": CONTRACT_VERSION,
-        "run_id": "RUN-20261127-0001",
-        "corpus_snapshot_hash": "b" * 64,
-        "policy_version": "1.0.0",
-        "reviews": [
-            {
-                "item_id": "UI-000002",
-                "menu_id": "MN-0002",
-                "page_id": "PG-000001",
-                "hierarchy_path": "外汇交易 > 即期簿记 > 起息日",
-                "domain_tag": "fx",
-                "concept_id": "CON-VALUE-DATE",
-                "en_text": "Value Date",
-                "zh_text": "起息日",
-                "suggested_zh": "",
-                "verdict": "保留",
-                "business_rationale": "",
-                "evidence_refs": [],
-                "human_review_status": "pending",
-            }
-        ],
-        "consistency_findings": [],
-    }
-    assert validate_payload("review", keep_review) == []
+@pytest.mark.parametrize("verdict", ["建议修改", "缺译", "来源冲突", "单语限制", "待核对"])
+@pytest.mark.parametrize("empty", [None, "", "   "])
+def test_reverse_review_requires_nonblank_english(review_payload, verdict, empty):
+    review_payload["audit_direction"] = "zh_to_en"
+    row = review_payload["reviews"][0]
+    row.update(verdict=verdict, suggested_en=empty)
+    assert any("suggested_en" in e for e in validate_payload("review", review_payload))
+    del row["suggested_zh"]
+    row["suggested_en"] = "Counterparty"
+    if verdict != "建议修改":
+        row["evidence_refs"] = []
+    assert validate_payload("review", review_payload) == []
+
+
+@pytest.mark.parametrize("direction", [None, "en_to_zh", "zh_to_en"])
+def test_keep_requires_its_target_field_even_when_blank(review_payload, direction):
+    row = review_payload["reviews"][0]
+    row["verdict"] = "保留"
+    if direction:
+        review_payload["audit_direction"] = direction
+    field = "suggested_en" if direction == "zh_to_en" else "suggested_zh"
+    row.pop(field, None)
+    assert any(field in e for e in validate_payload("review", review_payload))
+    for value in (None, ""):
+        row[field] = value
+        assert validate_payload("review", review_payload) == []
+
+
+@pytest.mark.parametrize(("options", "direction", "locale"), [
+    ([], "en_to_zh", "zh-CN"),
+    (["--direction", "en_to_zh"], "en_to_zh", "zh-CN"),
+    (["--direction", "en-to-zh"], "en_to_zh", "zh-CN"),
+    (["--direction", "zh-to-en"], "zh_to_en", "en-US"),
+    (["--direction", "zh_to_en", "--target-locale", "en-GB"], "zh_to_en", "en-GB"),
+])
+def test_run_init_audit_direction(tmp_path, options, direction, locale):
+    assert main(["run", "init", "--workspace", str(tmp_path), "--run-id", "RUN-20261201-0001",
+                 "--app-label", "Example", *options]) == 0
+    state = load_run_state(tmp_path)
+    assert (state["audit_direction"], state["target_locale"]) == (direction, locale)
+    assert direction in (tmp_path / "task_plan.md").read_text(encoding="utf-8")
+    policy = json.loads((tmp_path / "corpus/authority_policy.json").read_text(encoding="utf-8"))
+    assert policy["conflict_rules"]["forbid_zh_only_as_target_translation"] is True
 
 
 def test_semantic_validation_catches_broken_references_and_split_leakage() -> None:

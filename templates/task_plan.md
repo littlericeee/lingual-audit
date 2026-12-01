@@ -3,6 +3,7 @@
 - **App Label**: <Target System Name>
 - **Industry**: `<industry_slug>`
 - **Depth**: `standard`
+- **Audit direction**: `en_to_zh`
 - **Target Region / Locale**: `CN_MAINLAND` / `zh-CN`
 - **Current Phase**: `initialized`
 

@@ -331,6 +331,108 @@ def evidence(db: Path, en: str | None, domain: str = "fx", **kwargs: Any) -> dic
     return result
 
 
+@pytest.mark.parametrize(("english", "status", "verdict"), [
+    ("Counterparty", "observed", "建议修改"), ("Value Date", "observed", "保留"),
+    ("ui.value.date", "missing_or_raw_key", "缺译"), ("", "pairing_pending", "待核对"),
+])
+def test_chinese_source_drives_recall_and_english_verdict(finance_db, english, status, verdict):
+    item = ui(english, "起息日", en_status=status)
+    bundle = retrieve_for_item(finance_db, item, "fx", direction="zh_to_en")
+    assert validate_payload("evidence", bundle) == []
+    assert bundle["audit_direction"] == "zh_to_en"
+    assert bundle["query"]["target_locale"] == "en-US"
+    assert [c["candidate_en"] for c in bundle["candidates"]] == ["Value Date"]
+    first = bundle["candidates"][0]
+    assert first["applicability"] == "in_scope" and first["target_locale"] == "zh-CN"
+    assert {"exact_glossary", "cjk_bigram"} <= set(first["channels"])
+    assert predict_from_bundle(item, bundle) == {
+        "verdict": verdict, "suggested_en": "Value Date", "evidence_refs": [citation(bundle)],
+    }
+    missing = retrieve_for_item(finance_db, ui("Counterparty", None), "fx", direction="zh_to_en")
+    assert missing["candidates"] == []
+    by_code = retrieve_for_item(finance_db, ui(None, None, i18n_key_or_code="BIC"),
+                                "payments_messaging", direction="zh_to_en")
+    assert by_code["candidates"][0]["candidate_en"] == "Business Identifier Code"
+
+
+def test_reverse_conflict_variants_and_english_tiebreak(empty_db):
+    with closing(sqlite3.connect(empty_db)) as db, db:
+        for suffix, region, locale, term in [
+            ("A", "CN_MAINLAND", None, "Book"), ("B", "CN_MAINLAND", "zh-CN", "Ledger"),
+            ("C", "CN_MAINLAND", "en-GB", "Register"), ("D", "HK", "zh-HK", "Folder"),
+        ]:
+            doc = f"DOC-EXAMPLE-{suffix}"
+            add_document(db, doc, "fx", region=region, locale=locale)
+            add_term(db, f"GLS-{suffix}", doc, "fx", term, "账簿")
+        # An older entry may lack the explicit English locale declared by its document.
+        db.execute("UPDATE glossary_entries SET target_locale = NULL WHERE doc_id = 'DOC-EXAMPLE-C'")
+    item = ui("Ledger", "账簿")
+    bundle = retrieve_for_item(empty_db, item, "fx", direction="zh_to_en")
+    candidates = bundle["candidates"]
+    assert [(c["candidate_en"], c["applicability"]) for c in candidates] == [
+        ("Ledger", "in_scope"), ("Book", "in_scope"),
+        ("Register", "regional_variant"), ("Folder", "regional_variant"),
+    ]
+    flags = bundle["conflict_flags"]
+    assert flags["conflicting_en_terms"] == ["Ledger", "Book"]
+    assert flags["conflicting_zh_terms"] == [] and flags["en_only_evidence"] is False
+    assert flags["same_scope_conflict"]
+    assert predict_from_bundle(item, bundle)["verdict"] == "来源冲突"
+    cut = retrieve_for_item(empty_db, item, "fx", top_k=0, direction="zh_to_en")
+    assert predict_from_bundle(item, cut) == {
+        "verdict": "来源冲突", "suggested_en": "Ledger", "evidence_refs": [],
+    }
+
+
+@pytest.mark.parametrize("definition", [False, True])
+def test_reverse_rejects_single_language_and_definition_citations(empty_db, tmp_path, definition):
+    with closing(sqlite3.connect(empty_db)) as db, db:
+        add_document(db, "DOC-EXAMPLE", "fx")
+        if definition:
+            add_chunk(db, "DOC-EXAMPLE", "fx", "合成信用保护")
+        else:
+            db.execute("UPDATE documents SET language_scope = 'zh_only'")
+            add_term(db, "GLS-EXAMPLE", "DOC-EXAMPLE", "fx", "Credit Overlay", "合成信用保护")
+    item = ui("Legacy", "合成信用保护")
+    bundle = retrieve_for_item(empty_db, item, "fx", direction="zh_to_en")
+    assert bundle["candidates"][0]["applicability"] == "zh_definition_only"
+    assert bundle["conflict_flags"]["zh_only_evidence"]
+    assert predict_from_bundle(item, bundle)["verdict"] == "待核对"
+    row = review_item("Legacy", "合成信用保护", verdict="建议修改", suggested_en="Credit Overlay",
+                      evidence_refs=[citation(bundle)])
+    review = write_review(tmp_path, row, audit_direction="zh_to_en")
+    report = validate_reviews_against_index(review, empty_db)
+    assert not report["valid"] and any("ZH-only" in e for e in report["errors"])
+
+
+def test_reverse_packet_direction_and_cross_menu_english(finance_db, tmp_path):
+    bundle = retrieve_for_item(finance_db, ui("Legacy", "起息日"), "fx", direction="zh_to_en")
+    edited = review_item("Legacy", "起息日", verdict="建议修改", suggested_en="Value Date",
+                         evidence_refs=[citation(bundle)])
+    review = write_review(tmp_path, edited, audit_direction="zh_to_en")
+    packets = write_packets(tmp_path, bundle)
+    assert validate_reviews_against_index(review, finance_db, packets_path=packets)["valid"]
+    payload = json.loads(packets.read_text(encoding="utf-8"))
+    atomic_write_json(packets, {**payload, "audit_direction": "en_to_zh"})
+    report = validate_reviews_against_index(review, finance_db, packets_path=packets)
+    assert not report["valid"] and any("audit_direction" in e for e in report["errors"])
+    review = write_review(
+        tmp_path, edited, review_item("Date of Value", "起息日", number=2, suggested_en=None),
+        review_item("Skip", "起息日", number=3, verdict="待核对", suggested_en="Pending date"),
+        audit_direction="zh_to_en",
+    )
+    result = check_cross_menu_consistency(review)
+    assert result["finding_count"] == 1
+    finding = result["findings"][0]
+    assert finding["concept_key"] == "起息日"
+    assert finding["distinct_en_terms"] == ["Value Date", "Date of Value"]
+    payload = json.loads(review.read_text(encoding="utf-8"))
+    payload["consistency_findings"] = [finding]
+    assert validate_payload("review", payload) == []
+    finding["distinct_zh_terms"] = finding.pop("distinct_en_terms")
+    assert any("distinct_en_terms" in e for e in validate_payload("review", payload))
+
+
 def test_empty_index_and_hybrid_fallback(empty_db: Path) -> None:
     bundle = evidence(empty_db, "Unknown", mode="hybrid_vector_rerank")
     assert bundle["candidates"] == []
@@ -465,9 +567,40 @@ def test_conflict_survives_top_k_and_mirrors_do_not_inflate_support(finance_db: 
     assert len(conflict["candidates"]) == 1
     assert conflict["conflict_flags"]["same_scope_conflict"] is True
     assert set(conflict["conflict_flags"]["conflicting_zh_terms"]) == {"台账", "交易账簿"}
-    assert predict_from_bundle(ui("Folder"), conflict)["verdict"] == "来源冲突"
+    prediction = predict_from_bundle(ui("Folder"), conflict)
+    assert prediction["verdict"] == "来源冲突"
+    assert prediction["suggested_zh"] == conflict["candidates"][0]["candidate_zh"]
+    truncated = predict_from_bundle(ui("Folder"), evidence(finance_db, "Folder", top_k=0))
+    assert truncated["verdict"] == "来源冲突"
+    assert truncated["suggested_zh"] == prediction["suggested_zh"]
+    assert truncated["evidence_refs"] == []
     mirrors = evidence(finance_db, "Counterparty")
     assert [c["doc_id"] for c in mirrors["candidates"]] == ["DOC-CN-FX-2025"]
+
+
+@pytest.mark.parametrize(
+    ("en", "zh_status", "expected_verdict"),
+    [
+        ("Folder", "observed", "来源冲突"),
+        ("Settlement Instruction", "missing_or_raw_key", "缺译"),
+        ("Settlement Instruction", "pairing_pending", "待核对"),
+    ],
+)
+def test_prediction_uses_first_applicable_nonblank_term(
+    finance_db: Path, en: str, zh_status: str, expected_verdict: str
+) -> None:
+    bundle = evidence(finance_db, en)
+    first = bundle["candidates"][0]
+    refs = [citation(bundle, i) for i in range(len(bundle["candidates"]))]
+    bundle["candidates"][:0] = [
+        {**first, "evidence_id": "GLS-BLANK", "candidate_zh": "   "},
+        {**first, "evidence_id": "GLS-REGIONAL", "applicability": "regional_variant"},
+    ]
+
+    prediction = predict_from_bundle(ui(en, zh_status=zh_status), bundle)
+    assert prediction["verdict"] == expected_verdict
+    assert prediction["suggested_zh"] == first["candidate_zh"]
+    assert prediction["evidence_refs"] == (refs if expected_verdict == "来源冲突" else refs[:1])
 
 
 def test_vector_channel_fuses_with_lexical_evidence(finance_db: Path) -> None:
@@ -725,6 +858,7 @@ def test_empty_packet_bundle_allows_uncertain_review_without_citations(
         "Unknown",
         "待确认",
         verdict="待核对",
+        suggested_zh="未知",
         business_rationale="No authoritative evidence was retrieved.",
     )
 
@@ -787,7 +921,7 @@ def test_cross_menu_concept_drift_and_cross_domain_polysemy(tmp_path: Path) -> N
                 }
             ],
         ),
-        review_item("Margin", "忽略", number=5, verdict="待核对"),
+        review_item("Margin", "忽略", number=5, verdict="待核对", suggested_zh="点差"),
     )
     result = check_cross_menu_consistency(path)
     assert (result["finding_count"], result["conflict_count"], result["advisory_count"]) == (

@@ -162,6 +162,7 @@
           "properties": {
             "preserve_regional_variants": { "type": "boolean" },
             "forbid_en_only_as_target_translation": { "type": "boolean" },
+            "forbid_zh_only_as_target_translation": { "type": "boolean", "default": true },
             "flag_same_scope_conflict": { "type": "boolean" }
           }
         }

@@ -12,6 +12,7 @@ from typing import Any
 from lingual_audit.contracts import (
     CONTRACT_VERSION,
     ContractValidationError,
+    normalize_audit_direction,
     sha256_file,
     validate_payload,
 )
@@ -73,6 +74,7 @@ def default_authority_policy(
         "conflict_rules": {
             "preserve_regional_variants": True,
             "forbid_en_only_as_target_translation": True,
+            "forbid_zh_only_as_target_translation": True,
             "flag_same_scope_conflict": True,
         },
     }
@@ -97,6 +99,7 @@ def _render_task_plan(run_state: dict[str, Any]) -> str:
         f"- **App Label**: {run_state['scope']['app_label']}",
         f"- **Industry**: `{run_state['scope'].get('industry_label', 'general')}`",
         f"- **Depth**: `{run_state['depth']}`",
+        f"- **Audit direction**: `{run_state.get('audit_direction', 'en_to_zh')}`",
         f"- **Target Region / Locale**: `{run_state['target_region']}` / `{run_state['target_locale']}`",
         f"- **Policy Version**: `{run_state['policy_version']}`",
         f"- **Current Phase**: `{phase}`",
@@ -140,13 +143,15 @@ def init_workspace(
     app_label: str,
     depth: str = "standard",
     target_region: str = "CN_MAINLAND",
-    target_locale: str = "zh-CN",
+    target_locale: str | None = None,
     policy_version: str = "1.0.0",
     industry_label: str = "general",
     declared_menus: list[str] | None = None,
     role_alias: str = "read_only_auditor",
+    audit_direction: str = "en_to_zh",
 ) -> dict[str, Any]:
     """Initialize an external audit workspace with empty BYOG corpus slot and default authority policy."""
+    direction = normalize_audit_direction(audit_direction)
     ws = workspace.resolve()
     for sub in ("records/pages", "corpus/raw", "corpus/normalized", "deliverables"):
         (ws / sub).mkdir(parents=True, exist_ok=True)
@@ -160,7 +165,10 @@ def init_workspace(
         "phase": "initialized",
         "depth": depth,
         "target_region": target_region,
-        "target_locale": target_locale,
+        "target_locale": target_locale if target_locale is not None else (
+            "en-US" if direction == "zh_to_en" else "zh-CN"
+        ),
+        "audit_direction": direction,
         "policy_version": policy_version,
         "corpus_snapshot_hash": None,
         "inventory_snapshot_hash": None,
